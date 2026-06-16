@@ -156,6 +156,7 @@ Single-commit entries use the commit subject as the PR title and its body as the
 - Do not manually move commits between entries; each `base`/`head` pair moves as one block during rebase
 - History is assumed first-parent-linear within the stack range; merge commits inside a stack are not supported
 - Single writer per repo: mutating commands (`create`, `submit`, `rebase`, `sync`, `unstack`, `doctor --fix`) take an exclusive `flock` on `<git-dir>/gh-stack.lock`, so a second concurrent invocation fails fast instead of racing
+- Commits must be local and unpushed when first tagged: `gh stack` amends HEAD to attach the trailer (a SHA rewrite), so it refuses if HEAD is already pushed. The amend also invalidates GPG/SSH signatures; signing interaction is unsupported
 
 ## Exit codes
 

@@ -16,6 +16,16 @@ cmd_create() {
     die "current commit is already the head of entry ${existing_id}"
   fi
 
+  # Attaching the trailer amends HEAD, which rewrites its SHA. That is safe only
+  # while the commit is local: rewriting a pushed/shared commit is destructive
+  # and it invalidates any GPG/SSH signature. Refuse if HEAD is already on a
+  # remote-tracking branch.
+  local remote_refs
+  remote_refs="$(git branch -r --contains HEAD 2>/dev/null | sed 's/^[* ]*//' | paste -sd', ' - || true)"
+  if [ -n "$remote_refs" ]; then
+    die "HEAD $(git rev-parse --short HEAD) is already pushed (on: ${remote_refs}); tagging amends and rewrites it. Tag only local, unpushed commits."
+  fi
+
   base_commit="$(find_base_commit "$prefix" "$trunk_ref_name")"
   num="$(next_local_num "$prefix")"
   uuid="$(gen_uuid)"
