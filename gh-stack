@@ -6,6 +6,7 @@ GH_STACK_TRAILER="Gh-Stack-Id"
 REBASE_STATE_FILE=".git/gh-stack-rebase"
 
 GH_USER_CACHE="${GH_USER_CACHE:-}"
+FINISH_REBASE_RESULT=""
 
 usage() {
   cat <<'EOF'
@@ -343,8 +344,8 @@ expected_base_for_index() {
   parent_idx=$((idx - 1))
   while [ "$parent_idx" -ge 0 ]; do
     if entry_is_merged "${heads_ref[$parent_idx]}"; then
-      echo "$trunk"
-      return
+      parent_idx=$((parent_idx - 1))
+      continue
     fi
     echo "${shas_ref[$parent_idx]}"
     return
@@ -393,16 +394,20 @@ save_rebase_state() {
 }
 
 restore_rebase_state() {
-  local line i=0
+  local line orig_branch=""
   local id hb bb hs bs uuid ohs obs
 
   if [ ! -f "$REBASE_STATE_FILE" ]; then
     return 0
   fi
 
+  # Detach HEAD so branches in use by the worktree can be force-updated.
+  git checkout --detach >/dev/null 2>&1 || true
+
   while IFS= read -r line; do
   case "$line" in
-    start_idx=*|current_idx=*|orig_branch=*) ;;
+    start_idx=*|current_idx=*) ;;
+    orig_branch=*) orig_branch="${line#orig_branch=}" ;;
     *)
       IFS='|' read -r id hb bb hs bs uuid ohs obs <<< "$line"
       if git show-ref --verify --quiet "refs/heads/${hb}"; then
@@ -414,6 +419,10 @@ restore_rebase_state() {
       ;;
   esac
   done < "$REBASE_STATE_FILE"
+
+  if [ -n "$orig_branch" ] && git show-ref --verify --quiet "refs/heads/${orig_branch}"; then
+    git checkout "$orig_branch" >/dev/null 2>&1 || true
+  fi
   rm -f "$REBASE_STATE_FILE"
 }
 
@@ -433,9 +442,12 @@ finish_rebase_entry() {
     new_head="$(git rev-parse HEAD)"
   fi
 
+  # Detach HEAD so the head branch (currently checked out by the rebase) can be
+  # force-updated; git refuses to force-update a branch in use by a worktree.
+  git checkout --detach "$new_head" >/dev/null 2>&1
   git branch -f "$head_branch" "$new_head"
   git branch -f "$base_branch" "$expected_base"
-  echo "$new_head"
+  FINISH_REBASE_RESULT="$new_head"
 }
 
 cascade_rebase() {
@@ -501,14 +513,15 @@ cascade_rebase() {
     fi
 
     git checkout "$head_branch" 2>/dev/null || git checkout -B "$head_branch" "${ent_head_shas[$i]}"
-    if ! git rebase --onto "$expected_base" "$old_base"; then
+    if ! GIT_EDITOR=true git rebase --onto "$expected_base" "$old_base"; then
       save_rebase_state "$start_idx" "$i" ent_ids ent_head_branches ent_base_branches ent_head_shas ent_base_shas ent_uuids "$orig_branch"
       echo "✗ Rebase conflict in ${head_branch}" >&2
       git diff --name-only --diff-filter=U >&2 || true
       exit 3
     fi
 
-    new_head="$(finish_rebase_entry "$head_branch" "$base_branch" "$expected_base" "$uuid")"
+    finish_rebase_entry "$head_branch" "$base_branch" "$expected_base" "$uuid"
+    new_head="$FINISH_REBASE_RESULT"
     ent_head_shas[$i]="$new_head"
     ent_base_shas[$i]="$expected_base"
     parent_head="$new_head"
@@ -641,23 +654,38 @@ collect_tagged_commits() {
   local trunk_ref_name="$1"
   local prefix="$2"
   declare -A seen=()
-  local commit uuid
+  declare -A chosen=()
+  local commit uuid branch tip sort_key
 
+  # Head branch tips are authoritative for a UUID: after a rebase the rebased
+  # copy lives on the head branch while the original (same UUID) may still sit on
+  # the working branch. Prefer the head branch tip so doctor stays consistent.
+  while IFS= read -r branch; do
+    [ -z "$branch" ] && continue
+    tip="$(git rev-parse "$branch" 2>/dev/null || true)"
+    [ -z "$tip" ] && continue
+    uuid="$(commit_stack_id "$tip")"
+    if [ -n "$uuid" ] && [ -z "${seen[$uuid]:-}" ]; then
+      seen["$uuid"]=1
+      chosen["$uuid"]="$tip"
+    fi
+  done < <(git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true)
+
+  # Remaining tagged commits reachable from HEAD that have no head branch tip.
   while IFS= read -r commit; do
     [ -z "$commit" ] && continue
     uuid="$(commit_stack_id "$commit")"
     if [ -n "$uuid" ] && [ -z "${seen[$uuid]:-}" ]; then
       seen["$uuid"]=1
-      local sort_key
-      sort_key="$(git rev-list --count "${trunk_ref_name}..${commit}" 2>/dev/null || echo 0)"
-      printf '%s|%s|%s\n' "$uuid" "$commit" "$sort_key"
+      chosen["$uuid"]="$commit"
     fi
-  done < <(
-    {
-      git rev-list "${trunk_ref_name}..HEAD" 2>/dev/null || true
-      git for-each-ref --format='%(objectname)' "refs/heads/${prefix}/*/head" 2>/dev/null || true
-    } | sort -u
-  ) | sort -t'|' -k3 -n
+  done < <(git rev-list "${trunk_ref_name}..HEAD" 2>/dev/null || true)
+
+  for uuid in "${!chosen[@]}"; do
+    commit="${chosen[$uuid]}"
+    sort_key="$(git rev-list --count "${trunk_ref_name}..${commit}" 2>/dev/null || echo 0)"
+    printf '%s|%s|%s\n' "$uuid" "$commit" "$sort_key"
+  done | sort -t'|' -k3 -n
 }
 
 expected_base_for_tagged_commit() {
@@ -999,7 +1027,7 @@ cmd_rebase() {
     done < "$REBASE_STATE_FILE"
 
     if [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; then
-      if ! git rebase --continue; then
+      if ! GIT_EDITOR=true git rebase --continue; then
         exit 3
       fi
     fi
@@ -1009,7 +1037,8 @@ cmd_rebase() {
     local expected_base uuid new_head
     expected_base="$(expected_base_for_index "$current_idx" head_branches head_shas)"
     uuid="${uuids[$current_idx]}"
-    new_head="$(finish_rebase_entry "${head_branches[$current_idx]}" "${base_branches[$current_idx]}" "$expected_base" "$uuid")"
+    finish_rebase_entry "${head_branches[$current_idx]}" "${base_branches[$current_idx]}" "$expected_base" "$uuid"
+    new_head="$FINISH_REBASE_RESULT"
     head_shas[$current_idx]="$new_head"
     base_shas[$current_idx]="$expected_base"
     rm -f "$REBASE_STATE_FILE"
