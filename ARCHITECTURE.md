@@ -11,6 +11,8 @@ A **stack** is an ordered list of **entries**. Each entry is a contiguous commit
 
 where `prefix = gh/<github-username>` and `id` is either `local-<N>` (before submit) or the PR number `<PR#>` (after submit). The diff for entry *k* is `base..head`, which is exactly that layer's contribution — so each PR shows only its own changes.
 
+Note that the `/base` branch is **not** the PR's base on GitHub: higher PRs target the parent entry's `/head` branch (see `submit` below), so on the remote `/base` is no longer the merge target. Its remaining job is to record the historical base each entry was last replayed from — the `old_base` anchor that `rebase --onto <expected_base> <old_base>` needs to know which commits to move. That makes it real rebase state rather than pure redundancy; it is kept (and currently still pushed) for that reason, though strictly it only needs to exist locally.
+
 ```mermaid
 graph BT
     trunk["trunk (main)"]
@@ -38,6 +40,16 @@ Gh-Stack-Id: 0bd68c35-2be0-413e-a49a-eb4e16c4298c
 This UUID rides along through rebases (git replays trailers with the commit), so even if branch pointers get stale, the tool can always re-derive the true structure by walking commits and reading their trailers. That's what makes `doctor --fix` able to fully rebuild branches from history.
 
 > **Two layers, read accordingly.** Everything above this point — trailers-as-identity, discover-from-refs, the cascade re-parenting model — is the *stable conceptual layer* and is worth hand-maintaining. Everything below that names specific modules, functions, and exit codes is the *volatile implementation map*: it documents the current code but will drift the moment the code is refactored, so trust the source (and its comments) over this prose when they disagree.
+
+## Assumptions / limits
+
+These constraints come before the implementation deep dives on purpose: they bound everything below, and several are load-bearing for base discovery and re-parenting.
+
+A single linear stack per user prefix; first-parent-linear history within the stack range (no merge commits inside a stack); `origin/<trunk>` should be behind the first entry's base; and you shouldn't manually move commits between entries since each base/head pair moves as one block during rebase.
+
+**Commits must be local and unpushed when first tagged.** `cmd_create` attaches the `Gh-Stack-Id` trailer by amending HEAD, which rewrites the commit SHA. That is a history rewrite: it is destructive if the commit was already pushed or shared, and it invalidates any GPG/SSH signature on the commit (re-signing is not handled). `cmd_create` enforces the precondition — it refuses if HEAD already exists on a remote-tracking branch — but signing interaction remains unsupported.
+
+**Single writer per repo.** The discover-from-refs model assumes one mutating process at a time; two concurrent writers (e.g. an orchestrator and its subagents) could interleave amends and branch force-moves and corrupt the structure undetectably. Mutating commands (`create`, `submit`, `rebase`, `sync`, `unstack`, and `doctor --fix`) therefore take an exclusive non-blocking `flock` on `<git-dir>/gh-stack.lock`; a second concurrent invocation fails fast rather than racing. Read-only `view` and a plain `doctor` take no lock. If `flock` is unavailable the lock is skipped with a warning, and the single-writer assumption falls back to the caller.
 
 ## Implementation map (volatile)
 
@@ -290,7 +302,7 @@ stateDiagram-v2
 
 - **State lives in git, not config.** Branches + trailers are the source of truth; everything is rediscovered each run, which is what makes `doctor` possible.
 - **Trailers are the durable identity.** Branch pointers are disposable caches over the trailer-defined structure.
-- **One network call per command.** `load_pr_cache` is the only PR query; mutating commands fetch once up front.
+- **One PR-list query for reads.** `load_pr_cache` is the only PR query a command makes, never per-entry `gh pr view`. This applies to the *read* of PR state; it does not mean a command makes a single network call. `submit` in particular is inherently N calls and **not atomic** — per entry it creates a PR, renames both branches remotely, and edits the body — so a partial failure leaves a half-submitted stack. Its reconciliation path is `doctor --fix` (and re-running `submit` is safe).
 - **Offline-safe and deterministic.** `rebase` never calls `gh` directly — it reads only the cache snapshot, so it behaves identically offline (treating nothing as merged).
 - **Worktree safety.** Mutating commands require a clean tree; the engine detaches HEAD before force-moving checked-out branches, and uses `--force-with-lease`/`--atomic` for pushes.
 - **Recoverability.** Interrupted `submit` and conflicted `rebase` both have explicit reconciliation paths (`doctor --fix`, `rebase --continue/--abort` with a state file).
@@ -307,11 +319,3 @@ There is an unresolved tension between "**Trailers are the durable identity / br
 **The alternative** is to name head branches `gh/<user>/<uuid-prefix>/head` permanently, never rename, and keep the PR-number association where it already lives (the PR cache and the rendered PR body). The cost is purely cosmetic: remote branch names read as opaque UUIDs instead of `.../1234/head`, which is uglier for humans browsing branches on GitHub.
 
 **Current choice:** we keep the rename, accepting the extra API surface and failure mode, in exchange for human-readable `.../<PR#>/head` branch names on the remote. This is a deliberate fork, not an invariant — if the rename's fragility outweighs the readability, switching to permanent UUID names is a localized change (`submit` stops renaming; `next_local_num`/`extract_entry_id` stop parsing `PR#`).
-
-### Assumptions / limits
-
-A single linear stack per user prefix; first-parent-linear history within the stack range (no merge commits inside a stack); `origin/<trunk>` should be behind the first entry's base; and you shouldn't manually move commits between entries since each base/head pair moves as one block during rebase.
-
-**Commits must be local and unpushed when first tagged.** `cmd_create` attaches the `Gh-Stack-Id` trailer by amending HEAD, which rewrites the commit SHA. That is a history rewrite: it is destructive if the commit was already pushed or shared, and it invalidates any GPG/SSH signature on the commit (re-signing is not handled). `cmd_create` enforces the precondition — it refuses if HEAD already exists on a remote-tracking branch — but signing interaction remains unsupported.
-
-**Single writer per repo.** The discover-from-refs model assumes one mutating process at a time; two concurrent writers (e.g. an orchestrator and its subagents) could interleave amends and branch force-moves and corrupt the structure undetectably. Mutating commands (`create`, `submit`, `rebase`, `sync`, `unstack`, and `doctor --fix`) therefore take an exclusive non-blocking `flock` on `<git-dir>/gh-stack.lock`; a second concurrent invocation fails fast rather than racing. Read-only `view` and a plain `doctor` take no lock. If `flock` is unavailable the lock is skipped with a warning, and the single-writer assumption falls back to the caller.
