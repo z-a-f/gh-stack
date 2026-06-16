@@ -9,19 +9,19 @@ A **stack** is an ordered list of **entries**. Each entry is a contiguous commit
 - `<prefix>/<id>/base` — the commit *below* the range (exclusive)
 - `<prefix>/<id>/head` — the tip commit of the range (inclusive)
 
-where `prefix = gh/<github-username>` and `id` is either `local-<N>` (before submit) or the PR number `<PR#>` (after submit). The diff for entry *k* is `base..head`, which is exactly that layer's contribution — so each PR shows only its own changes.
+where `prefix = gh/<github-username>` and `id` is the entry's `Gh-Stack-Id` trailer **UUID**, assigned once at create time and never changed. There is no `local-N`-vs-`PR#` namespace and no rename: the branch name equals the durable identity for the entry's whole life. The PR number is metadata only (it lives in the PR cache and the PR-body stack section, never in a branch name). The diff for entry *k* is `base..head`, which is exactly that layer's contribution — so each PR shows only its own changes.
 
 Note that the `/base` branch is **not** the PR's base on GitHub: higher PRs target the parent entry's `/head` branch (see `submit` below), so on the remote `/base` is no longer the merge target. Its remaining job is to record the historical base each entry was last replayed from — the `old_base` anchor that `rebase --onto <expected_base> <old_base>` needs to know which commits to move. That makes it real rebase state rather than pure redundancy; it is kept (and currently still pushed) for that reason, though strictly it only needs to exist locally.
 
 ```mermaid
 graph BT
     trunk["trunk (main)"]
-    b0["gh/user/PR1/base<br/>(= trunk)"]
-    h0["gh/user/PR1/head<br/>Gh-Stack-Id: aaaa"]
-    b1["gh/user/PR2/base<br/>(= PR1 head)"]
-    h1["gh/user/PR2/head<br/>Gh-Stack-Id: bbbb"]
-    b2["gh/user/PR3/base<br/>(= PR2 head)"]
-    h2["gh/user/PR3/head<br/>Gh-Stack-Id: cccc"]
+    b0["gh/user/aaaa/base<br/>(= trunk)"]
+    h0["gh/user/aaaa/head<br/>Gh-Stack-Id: aaaa"]
+    b1["gh/user/bbbb/base<br/>(= aaaa head)"]
+    h1["gh/user/bbbb/head<br/>Gh-Stack-Id: bbbb"]
+    b2["gh/user/cccc/base<br/>(= bbbb head)"]
+    h2["gh/user/cccc/head<br/>Gh-Stack-Id: cccc"]
 
     trunk --> b0 --> h0
     h0 -. "entry 0 diff = base..head" .- b0
@@ -63,7 +63,7 @@ graph TD
     core["lib/core.sh<br/>constants, globals, output + git helpers"]
     model["lib/model.sh<br/>stack discovery, trailers, PR cache"]
     rebase["lib/rebase.sh<br/>cascade engine, conflict state"]
-    branches["lib/branches.sh<br/>push/rename, PR-body rendering"]
+    branches["lib/branches.sh<br/>push, PR-body rendering"]
     commands["lib/commands.sh<br/>cmd_* implementations"]
 
     entry --> core
@@ -84,7 +84,7 @@ graph TD
 | `lib/core.sh` | Constants (trailer key, marker strings, rebase-state path), the PR cache globals, output helpers (`die`/`info`/`warn`), and git/repo resolution (`trunk_branch`, `trunk_ref`, `trunk_sha`, `stack_prefix`, `gen_uuid`, `require_clean_worktree`). |
 | `lib/model.sh` | The stack "data layer": trailer read/write, entry discovery, the `list_entries`/`load_entry_arrays` loaders, and the PR-metadata cache. |
 | `lib/rebase.sh` | The cascade-rebase engine plus conflict state save/restore. |
-| `lib/branches.sh` | Branch push/rename operations and PR-body stack-section rendering. |
+| `lib/branches.sh` | Branch push operations and PR-body stack-section rendering. |
 | `lib/commands.sh` | One `cmd_*` function per subcommand. |
 
 The symlink resolution at the top of `gh-stack` matters: it ensures the `lib/*.sh` modules are always sourced from the repo that ships with the extension, no matter how the binary was invoked.
@@ -103,7 +103,7 @@ Rather than store state in a config file, the tool **discovers** the stack on ev
 ### Base discovery and numbering
 
 - `find_base_commit` walks `git rev-list --first-parent HEAD` to find where the new entry should start: the first ancestor that is either an existing head-branch tip or already carries a stack trailer. Failing that, `fallback_base_commit` uses the merge-base against `origin/<trunk>` (or local trunk).
-- `next_local_num` scans both local and remote head/base refs to pick the next free `local-N` number, tolerating both `local-N` and bare-number (`PR#`) ids.
+- `extract_entry_id` recovers an entry's id from a branch name by stripping the `<prefix>/` and `/head` segments. That id *is* the `Gh-Stack-Id` UUID — there is no longer any `local-N` or bare-`PR#` parsing, and no `next_local_num` numbering, because branch names never change.
 - `collect_tagged_commits` and `expected_base_for_tagged_commit` reconstruct the stack purely from trailers (used by `doctor`), preferring head-branch tips as authoritative for a UUID over a possibly-stale copy on the working branch.
 
 ### PR metadata cache
@@ -116,7 +116,7 @@ The failure mode is **not binary**, and the unsafe case is the middle one. A cle
 
 ### `gh stack` (create — the default, no subcommand)
 
-`cmd_create` is the bare-invocation path. It refuses if HEAD already has a trailer, otherwise: finds the base commit, picks the next `local-N`, generates a UUID, **amends HEAD to attach the trailer**, and snapshots two branches (`base` at the base commit, `head` at HEAD). Critically it does **not** move your working branch — you keep committing and run `gh stack` again to add the next layer.
+`cmd_create` is the bare-invocation path. It refuses if HEAD already has a trailer, otherwise: finds the base commit, generates a UUID, **amends HEAD to attach the trailer**, and snapshots two branches named from that UUID (`<prefix>/<uuid>/base` at the base commit, `<prefix>/<uuid>/head` at HEAD). The UUID is the entry's identity for life — there is no `local-N` numbering. Critically it does **not** move your working branch — you keep committing and run `gh stack` again to add the next layer.
 
 ```mermaid
 sequenceDiagram
@@ -130,11 +130,11 @@ sequenceDiagram
         create-->>User: die "already head of entry"
     else
         create->>git: find_base_commit (rev-list --first-parent)
-        create->>create: next_local_num, gen_uuid
+        create->>create: gen_uuid
         create->>git: commit --amend --trailer Gh-Stack-Id:<uuid>
-        create->>git: branch <id>/base @ base_commit
-        create->>git: branch <id>/head @ HEAD
-        create-->>User: Created stack entry local-N
+        create->>git: branch <uuid>/base @ base_commit
+        create->>git: branch <uuid>/head @ HEAD
+        create-->>User: Created stack entry <uuid>
     end
 ```
 
@@ -144,11 +144,12 @@ The most involved command. In order:
 
 1. `git fetch` first (so `--force-with-lease` later is evaluated against fresh remote refs), then `load_pr_cache`.
 2. `push_stack_branches` pushes all non-merged base+head branches atomically with `--force-with-lease`.
-3. For each entry, create a PR (or reuse an existing one). **PR targeting**: the bottom entry targets real trunk (so merging it advances the default branch); every higher entry targets its parent's `head` branch (so GitHub auto-retargets the child onto trunk when the parent merges). Either way each PR's diff is just that layer.
-4. Rename branches from `local-N` to the actual PR number, both remotely (`gh api .../branches/.../rename`) and locally.
-5. Re-render every PR body's stack section.
+3. For each entry, decide **create-vs-reuse from the PR cache, keyed by the head branch**: a cache hit means the entry already has a PR (pull its title/body and leave it alone); a miss means open a new one with `gh pr create`. Because branch names are stable and the decision is per entry, a second `submit` on an already-submitted stack creates zero PRs and exits 0. **PR targeting**: the bottom entry targets real trunk (so merging it advances the default branch); every higher entry targets its parent's `head` branch (so GitHub auto-retargets the child onto trunk when the parent merges). Either way each PR's diff is just that layer.
+4. Re-render every PR body's stack section.
 
-Single-commit entries use the commit subject/body as PR title/body; multi-commit entries use the head subject and an empty body.
+**No branch is ever renamed.** This is the key correctness property: GitHub closes any open PR whose *head* branch is renamed (it only retargets PRs that use the branch as a *base*), so the old `local-N → PR#` rename closed every PR it had just created. Stable UUID names sidestep the problem entirely.
+
+Single-commit entries use the commit subject/body as PR title/body; multi-commit entries use the head subject and an empty body. The `gh pr create` result is captured and its exit status checked explicitly (under `set -o pipefail` a piped `| tail` would otherwise mask a create failure); a failed create aborts with a clear message and the idempotent re-run reconciles it.
 
 ```mermaid
 sequenceDiagram
@@ -163,19 +164,14 @@ sequenceDiagram
     submit->>git: push --atomic --force-with-lease (base+head refs)
 
     loop each entry (bottom → top)
-        alt id is local-N
+        alt PR cache miss (no PR for head branch)
             submit->>git: title/body from commit(s)
             note over submit: base = trunk (i==0) else parent head branch
-            submit->>gh: gh pr create --base --head
+            submit->>gh: gh pr create --base --head (status checked)
             gh-->>submit: PR url / number
-        else already has PR
+        else cache hit (head branch already has PR)
             submit->>gh: gh pr view (title/body)
         end
-    end
-
-    loop each local-N entry
-        submit->>gh: rename remote base/head → PR#
-        submit->>git: rename local base/head → PR#
     end
 
     loop each entry
@@ -248,7 +244,7 @@ Read-only status. Loads entries + PR cache and prints either a human view (icons
 
 ### `gh stack doctor [--fix]`
 
-The integrity checker and the reason the trailer design exists. It cross-references three sources — head branches, tagged commits reachable from HEAD (`collect_tagged_commits`), and computed expected bases — and reports: duplicate UUIDs, missing base branches, untracked tagged commits (a trailer with no branch), stale head branches, misaligned bases, orphaned head branches, missing trailers, and **merge commits inside the stack range** (which silently break the `--first-parent` base discovery the whole model relies on — reported, not auto-repaired). With `--fix` it repairs each repairable case: recreating missing branches, repointing stale/misaligned ones, and minting fresh `local-N` names for tagged commits that lost their branches. Because `--fix` mutates based on the same ordering heuristics it is checking, `--fix --dry-run` prints the exact create/repoint plan without touching any ref, so the repair can be eyeballed before it runs. It's also the recovery path for an interrupted `submit`. Exit code 1 if issues remain unfixed.
+The integrity checker and the reason the trailer design exists. It cross-references three sources — head branches, tagged commits reachable from HEAD (`collect_tagged_commits`), and computed expected bases — and reports: duplicate UUIDs, missing base branches, untracked tagged commits (a trailer with no branch), stale head branches, misaligned bases, orphaned head branches, missing trailers, and **merge commits inside the stack range** (which silently break the `--first-parent` base discovery the whole model relies on — reported, not auto-repaired). With `--fix` it repairs each repairable case: recreating missing branches, repointing stale/misaligned ones, and minting branches named from a tagged commit's own `Gh-Stack-Id` UUID for tagged commits that lost their branches. Because `--fix` mutates based on the same ordering heuristics it is checking, `--fix --dry-run` prints the exact create/repoint plan without touching any ref, so the repair can be eyeballed before it runs. It's also the recovery path for an interrupted `submit`. Exit code 1 if issues remain unfixed.
 
 ```mermaid
 flowchart TD
@@ -265,7 +261,7 @@ flowchart TD
     c3 --> fixq
     c4 --> fixq
     c5 --> fixq{--fix?}
-    fixq -->|yes| repair[recreate / repoint branches<br/>mint local-N for orphan tags] --> rerun([re-run doctor])
+    fixq -->|yes| repair[recreate / repoint branches<br/>mint uuid branch for orphan tags] --> rerun([re-run doctor])
     fixq -->|no| issuesq{issues > 0?}
     issuesq -->|yes| exit1([exit 1]) 
     issuesq -->|no| healthy([Stack is healthy])
@@ -273,12 +269,11 @@ flowchart TD
 
 ### `gh stack unstack [--local]`
 
-Tears down the bookkeeping: deletes all base/head branches locally (and remotely unless `--local`). Commits and their `Gh-Stack-Id` trailers are preserved, and open PRs are **not** closed — it just removes the stack scaffolding.
+Tears down the bookkeeping: deletes all base/head branches locally (and remotely unless `--local`). Commits and their `Gh-Stack-Id` trailers are preserved. Note that deleting a head branch on the remote **closes** the open PR that used it as head, so a non-`--local` unstack warns that the PRs are now closed; `--local` leaves the remote (and therefore the PRs) untouched.
 
 ## Branch operations & PR bodies (`lib/branches.sh`)
 
 - `push_stack_branches` builds a ref list of non-merged base+head branches and pushes them in one `git push --atomic --force-with-lease`.
-- `rename_remote_branch`/`rename_local_branch` handle the `local-N` → `PR#` transition (remote rename via the GitHub API with URL-encoded slashes).
 - `build_stack_section` + `append_stack_to_body` render a stack list into each PR body. It's delimited by an invisible HTML marker (`<!-- gh-stack -->`) so it never collides with your own content and can be idempotently replaced. Merged entries get a checkmark, open ones an open box, and the current PR a trailing `←`.
 
 ## End-to-end lifecycle
@@ -288,7 +283,7 @@ stateDiagram-v2
     [*] --> Committing
     Committing --> LocalEntry: gh stack (amend + tag + branches)
     LocalEntry --> Committing: keep committing / gh stack again
-    LocalEntry --> Submitted: gh stack submit (push, open PRs, rename → PR#)
+    LocalEntry --> Submitted: gh stack submit (push, open PRs)
     Submitted --> Submitted: gh stack sync (fetch, rebase, push)
     Submitted --> Rebased: gh stack rebase (re-parent onto updated parents)
     Rebased --> Submitted: gh stack submit / sync
@@ -301,21 +296,16 @@ stateDiagram-v2
 ## Cross-cutting design principles
 
 - **State lives in git, not config.** Branches + trailers are the source of truth; everything is rediscovered each run, which is what makes `doctor` possible.
-- **Trailers are the durable identity.** Branch pointers are disposable caches over the trailer-defined structure.
-- **One PR-list query for reads.** `load_pr_cache` is the only PR query a command makes, never per-entry `gh pr view`. This applies to the *read* of PR state; it does not mean a command makes a single network call. `submit` in particular is inherently N calls and **not atomic** — per entry it creates a PR, renames both branches remotely, and edits the body — so a partial failure leaves a half-submitted stack. Its reconciliation path is `doctor --fix` (and re-running `submit` is safe).
+- **Trailers are the durable identity — without exception.** Branch pointers are disposable caches over the trailer-defined structure, and the branch *name* is now literally the trailer UUID, so even the name carries no state that needs reconciling. Nothing renames a branch, ever.
+- **One PR-list query for reads.** `load_pr_cache` is the only PR query a command makes, never per-entry `gh pr view`. This applies to the *read* of PR state; it does not mean a command makes a single network call. `submit` in particular is inherently N calls and **not atomic** — per entry it may create a PR and edit its body — so a partial failure leaves a half-submitted stack. It is, however, idempotent: re-running `submit` reuses every existing PR (cache lookup keyed by head branch) and only creates the ones still missing, and `doctor --fix` reconciles branch drift.
 - **Offline-safe and deterministic.** `rebase` never calls `gh` directly — it reads only the cache snapshot, so it behaves identically offline (treating nothing as merged).
 - **Worktree safety.** Mutating commands require a clean tree; the engine detaches HEAD before force-moving checked-out branches, and uses `--force-with-lease`/`--atomic` for pushes.
 - **Recoverability.** Interrupted `submit` and conflicted `rebase` both have explicit reconciliation paths (`doctor --fix`, `rebase --continue/--abort` with a state file).
 
-### Design fork: the `local-N → PR#` rename
+### Resolved: stable UUID branch names (why nothing renames)
 
-There is an unresolved tension between "**Trailers are the durable identity / branch pointers are disposable caches**" and the fact that the branch *name* still encodes the PR number. If the name is a disposable cache, it does not need to match the PR at all. The entire rename apparatus exists only to make that cache's name match the PR:
+Branches are named `gh/<user>/<uuid>/{head,base}` from creation and never change. The PR-number association lives only where it belongs — the PR cache and the rendered PR-body stack section — so the "branch pointers are disposable caches" principle now holds with no exception.
 
-- the GitHub branch-rename API call (`rename_remote_branch`),
-- the local `git branch -m` (`rename_local_branch`),
-- the dual `local-N` / bare-`PR#` parsing threaded through `next_local_num` and `extract_entry_id`,
-- and a whole class of submit failure — the remote rename is the most API-fragile step in `submit`, reconciled only by `doctor --fix`.
+This is a correctness fix, not a style preference. GitHub's [documented branch-rename behavior](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-branches-in-your-repository/renaming-a-branch) is asymmetric: renaming a branch **retargets** open PRs that use it as a *base*, but **closes** any open PR that uses it as its *head*. The previous design created every PR against a `local-N` head branch and then renamed `local-N/head → PR#/head` — and each head rename closed the PR it had just created. The bug is unfixable by reordering: the rename target (the PR number) does not exist until `gh pr create` returns, so you cannot rename before creating, and renaming after creating closes the PR. The only correct fix is to never rename a branch that has an open PR.
 
-**The alternative** is to name head branches `gh/<user>/<uuid-prefix>/head` permanently, never rename, and keep the PR-number association where it already lives (the PR cache and the rendered PR body). The cost is purely cosmetic: remote branch names read as opaque UUIDs instead of `.../1234/head`, which is uglier for humans browsing branches on GitHub.
-
-**Current choice:** we keep the rename, accepting the extra API surface and failure mode, in exchange for human-readable `.../<PR#>/head` branch names on the remote. This is a deliberate fork, not an invariant — if the rename's fragility outweighs the readability, switching to permanent UUID names is a localized change (`submit` stops renaming; `next_local_num`/`extract_entry_id` stop parsing `PR#`).
+Removing the rename also deleted a whole class of `submit` failure (the GitHub branch-rename API call was its most fragile step) and the dual `local-N` / bare-`PR#` parsing that used to be threaded through the model. The only cost is cosmetic: remote branch names read as opaque UUIDs (`.../<uuid>/head`) instead of `.../1234/head`. The PR number is still one click away in the PR itself and in every PR body's stack section.

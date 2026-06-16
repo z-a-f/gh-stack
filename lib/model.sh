@@ -17,45 +17,14 @@ tag_head_with_id() {
   git -c trailer.ifexists=replace commit --amend --no-edit --trailer "${GH_STACK_TRAILER}:${uuid}"
 }
 
+# The entry id is the Gh-Stack-Id trailer UUID, embedded directly in the branch
+# name (gh/<user>/<uuid>/{head,base}). There is no longer a local-N vs PR#
+# namespace: this strips the prefix and the /head suffix to recover the UUID.
 extract_entry_id() {
   local prefix="$1"
   local branch="$2"
   local id_part="${branch#${prefix}/}"
   echo "${id_part%/head}"
-}
-
-next_local_num() {
-  local prefix="$1"
-  local max=0
-  local ref id_part num
-
-  while IFS= read -r ref; do
-    [ -z "$ref" ] && continue
-    id_part="${ref#${prefix}/}"
-    id_part="${id_part%/head}"
-    id_part="${id_part%/base}"
-
-    if [[ "$id_part" =~ ^local-([0-9]+)$ ]]; then
-      num="${BASH_REMATCH[1]}"
-    elif [[ "$id_part" =~ ^[0-9]+$ ]]; then
-      num="$id_part"
-    else
-      continue
-    fi
-
-    if [ "$num" -gt "$max" ]; then
-      max="$num"
-    fi
-  done < <(
-    {
-      git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true
-      git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/base" 2>/dev/null || true
-      git for-each-ref --format='%(refname:short)' "refs/remotes/*/${prefix}/*/head" 2>/dev/null || true
-      git for-each-ref --format='%(refname:short)' "refs/remotes/*/${prefix}/*/base" 2>/dev/null || true
-    } | sed -E 's|/base$|/head|' | sort -u
-  )
-
-  echo $((max + 1))
 }
 
 find_base_commit() {
