@@ -37,7 +37,11 @@ Gh-Stack-Id: 0bd68c35-2be0-413e-a49a-eb4e16c4298c
 
 This UUID rides along through rebases (git replays trailers with the commit), so even if branch pointers get stale, the tool can always re-derive the true structure by walking commits and reading their trailers. That's what makes `doctor --fix` able to fully rebuild branches from history.
 
-## Code layout
+> **Two layers, read accordingly.** Everything above this point — trailers-as-identity, discover-from-refs, the cascade re-parenting model — is the *stable conceptual layer* and is worth hand-maintaining. Everything below that names specific modules, functions, and exit codes is the *volatile implementation map*: it documents the current code but will drift the moment the code is refactored, so trust the source (and its comments) over this prose when they disagree.
+
+## Implementation map (volatile)
+
+> The module table and the function-level descriptions in this section track the code as it stands today and are expected to drift on refactor. They are kept here for orientation; the authoritative description of any function is the function itself.
 
 The entry point is a thin dispatcher; all logic lives in sourced modules:
 
