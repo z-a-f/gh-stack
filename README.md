@@ -14,6 +14,22 @@ A [GitHub CLI extension](https://docs.github.com/en/github-cli/github-cli/creati
 gh extension install .
 ```
 
+## Project structure
+
+The extension is split into a thin entry point plus sourced library modules. `gh extension install` ships the whole repo, so the entry point resolves its own real path (following symlinks) and sources `lib/*.sh` at runtime:
+
+| Path | Responsibility |
+|------|----------------|
+| `gh-stack` | Entry point: resolves its directory, sources `lib/*.sh`, runs the `main` command dispatcher |
+| `lib/core.sh` | Constants, globals, output helpers (`die`/`info`/`warn`), `usage`, git/repo helpers, `json_escape` |
+| `lib/model.sh` | Stack/trailer helpers, entry discovery, `load_entry_arrays`, PR metadata cache |
+| `lib/rebase.sh` | Rebase engine (`cascade_rebase`) and rebase-state save/restore/finish |
+| `lib/branches.sh` | Branch rename/push operations and PR-body stack-section rendering |
+| `lib/commands.sh` | `cmd_*` implementations for each subcommand |
+| `script/check.sh` | Smoke/syntax check (`bash -n` on all files + `gh-stack --help`) |
+
+Run `script/check.sh` after editing any of these files.
+
 ## Workflow
 
 ```bash

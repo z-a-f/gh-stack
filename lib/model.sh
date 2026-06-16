@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# Stack model: trailer/id helpers, entry discovery, and the PR metadata cache.
+# This file is sourced by the gh-stack entry point; it is never executed directly.
+
+commit_stack_id() {
+  local commitish="$1"
+  local id
+  id="$(git show -s --format="%(trailers:key=${GH_STACK_TRAILER},valueonly)" "$commitish" 2>/dev/null || true)"
+  id="${id//$'\n'/}"
+  id="${id#"${id%%[![:space:]]*}"}"
+  id="${id%"${id##*[![:space:]]}"}"
+  echo "$id"
+}
+
+tag_head_with_id() {
+  local uuid="$1"
+  git -c trailer.ifexists=replace commit --amend --no-edit --trailer "${GH_STACK_TRAILER}:${uuid}"
+}
+
+extract_entry_id() {
+  local prefix="$1"
+  local branch="$2"
+  local id_part="${branch#${prefix}/}"
+  echo "${id_part%/head}"
+}
+
+next_local_num() {
+  local prefix="$1"
+  local max=0
+  local ref id_part num
+
+  while IFS= read -r ref; do
+    [ -z "$ref" ] && continue
+    id_part="${ref#${prefix}/}"
+    id_part="${id_part%/head}"
+    id_part="${id_part%/base}"
+
+    if [[ "$id_part" =~ ^local-([0-9]+)$ ]]; then
+      num="${BASH_REMATCH[1]}"
+    elif [[ "$id_part" =~ ^[0-9]+$ ]]; then
+      num="$id_part"
+    else
+      continue
+    fi
+
+    if [ "$num" -gt "$max" ]; then
+      max="$num"
+    fi
+  done < <(
+    {
+      git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true
+      git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/base" 2>/dev/null || true
+      git for-each-ref --format='%(refname:short)' "refs/remotes/*/${prefix}/*/head" 2>/dev/null || true
+      git for-each-ref --format='%(refname:short)' "refs/remotes/*/${prefix}/*/base" 2>/dev/null || true
+    } | sed -E 's|/base$|/head|' | sort -u
+  )
+
+  echo $((max + 1))
+}
+
+find_base_commit() {
+  local prefix="$1"
+  local trunk_ref_name="$2"
+  declare -A head_commits=()
+
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    local sha="${line%% *}"
+    head_commits["$sha"]=1
+  done < <(git for-each-ref --format='%(objectname) %(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true)
+
+  local commit
+  local first=true
+  while IFS= read -r commit; do
+    if $first; then
+      first=false
+      continue
+    fi
+    if [ -n "${head_commits[$commit]:-}" ]; then
+      echo "$commit"
+      return 0
+    fi
+    local cid
+    cid="$(commit_stack_id "$commit")"
+    if [ -n "$cid" ]; then
+      echo "$commit"
+      return 0
+    fi
+  done < <(git rev-list --first-parent HEAD)
+
+  fallback_base_commit "$trunk_ref_name"
+}
+
+fallback_base_commit() {
+  local trunk_ref_name="$1"
+  local trunk_branch_name head_sha mb trunk_sha
+
+  trunk_branch_name="$(trunk_branch)"
+  head_sha="$(git rev-parse HEAD)"
+
+  if git rev-parse --verify "origin/${trunk_branch_name}" >/dev/null 2>&1; then
+    mb="$(git merge-base HEAD "origin/${trunk_branch_name}")"
+    if [ "$mb" != "$head_sha" ]; then
+      echo "$mb"
+      return 0
+    fi
+  fi
+
+  if git rev-parse --verify "$trunk_ref_name" >/dev/null 2>&1; then
+    trunk_sha="$(git rev-parse "$trunk_ref_name")"
+    mb="$(git merge-base HEAD "$trunk_sha")"
+    if [ "$mb" != "$head_sha" ]; then
+      echo "$mb"
+      return 0
+    fi
+  fi
+
+  die "cannot determine stack base; fetch origin/${trunk_branch_name} or work on a branch ahead of ${trunk_branch_name}"
+}
+
+list_entries() {
+  local prefix trunk_ref_name raw_lines
+  prefix="$(stack_prefix)"
+  trunk_ref_name="$(trunk_ref)"
+  raw_lines=""
+
+  local head_branch id_part base_branch head_sha base_sha uuid sort_key
+  while IFS= read -r head_branch; do
+    [ -z "$head_branch" ] && continue
+    id_part="$(extract_entry_id "$prefix" "$head_branch")"
+    base_branch="${prefix}/${id_part}/base"
+    if ! git rev-parse --verify "$base_branch" >/dev/null 2>&1; then
+      die "missing base branch for ${head_branch}"
+    fi
+    head_sha="$(git rev-parse "$head_branch")"
+    base_sha="$(git rev-parse "$base_branch")"
+    uuid="$(commit_stack_id "$head_sha")"
+    sort_key="$(git rev-list --count "${trunk_ref_name}..${head_sha}" 2>/dev/null || echo 0)"
+    raw_lines+="${id_part}|${head_branch}|${base_branch}|${head_sha}|${base_sha}|${uuid}|${sort_key}"$'\n'
+  done < <(git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true)
+
+  if [ -n "$raw_lines" ]; then
+    printf '%s' "$raw_lines" | sort -t'|' -k7 -n
+  fi
+}
+
+load_entry_arrays() {
+  local -n _ids=$1
+  local -n _head_branches=$2
+  local -n _base_branches=$3
+  local -n _head_shas=$4
+  local -n _base_shas=$5
+  local -n _uuids=$6
+
+  _ids=()
+  _head_branches=()
+  _base_branches=()
+  _head_shas=()
+  _base_shas=()
+  _uuids=()
+
+  local line id hb bb hs bs uuid sk
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    IFS='|' read -r id hb bb hs bs uuid sk <<< "$line"
+    _ids+=("$id")
+    _head_branches+=("$hb")
+    _base_branches+=("$bb")
+    _head_shas+=("$hs")
+    _base_shas+=("$bs")
+    _uuids+=("$uuid")
+  done < <(list_entries)
+}
+
+find_commit_with_stack_id() {
+  local uuid="$1"
+  local upto="$2"
+  local from="${3:-}"
+  local commit cid
+
+  if [ -n "$from" ]; then
+  while IFS= read -r commit; do
+    [ -z "$commit" ] && continue
+    cid="$(commit_stack_id "$commit")"
+    if [ "$cid" = "$uuid" ]; then
+      echo "$commit"
+      return 0
+    fi
+  done < <(git rev-list "${from}..${upto}" 2>/dev/null || true)
+  else
+    cid="$(commit_stack_id "$upto")"
+    if [ "$cid" = "$uuid" ]; then
+      echo "$(git rev-parse "$upto")"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Populate the PR cache with a single `gh pr list` call. Best-effort: failures
+# (e.g. offline) leave the cache empty so callers degrade to a local-only view.
+load_pr_cache() {
+  PR_CACHE_LOADED=true
+  local hb num state url
+  while IFS=$'\t' read -r hb num state url; do
+    [ -z "$hb" ] && continue
+    PR_STATE_CACHE["$hb"]="$state"
+    PR_NUM_CACHE["$hb"]="$num"
+    PR_URL_CACHE["$hb"]="$url"
+  done < <(gh pr list --state all --limit 200 \
+    --json number,headRefName,state,url \
+    --jq '.[] | [.headRefName, (.number|tostring), .state, .url] | @tsv' 2>/dev/null || true)
+}
+
+entry_pr_state() {
+  echo "${PR_STATE_CACHE[$1]:-}"
+}
+
+entry_pr_number() {
+  echo "${PR_NUM_CACHE[$1]:-}"
+}
+
+entry_pr_url() {
+  echo "${PR_URL_CACHE[$1]:-}"
+}
+
+entry_is_merged() {
+  [ "$(entry_pr_state "$1")" = "MERGED" ]
+}
+
+collect_tagged_commits() {
+  local trunk_ref_name="$1"
+  local prefix="$2"
+  declare -A seen=()
+  declare -A chosen=()
+  local commit uuid branch tip sort_key
+
+  # Head branch tips are authoritative for a UUID: after a rebase the rebased
+  # copy lives on the head branch while the original (same UUID) may still sit on
+  # the working branch. Prefer the head branch tip so doctor stays consistent.
+  while IFS= read -r branch; do
+    [ -z "$branch" ] && continue
+    tip="$(git rev-parse "$branch" 2>/dev/null || true)"
+    [ -z "$tip" ] && continue
+    uuid="$(commit_stack_id "$tip")"
+    if [ -n "$uuid" ] && [ -z "${seen[$uuid]:-}" ]; then
+      seen["$uuid"]=1
+      chosen["$uuid"]="$tip"
+    fi
+  done < <(git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true)
+
+  # Remaining tagged commits reachable from HEAD that have no head branch tip.
+  while IFS= read -r commit; do
+    [ -z "$commit" ] && continue
+    uuid="$(commit_stack_id "$commit")"
+    if [ -n "$uuid" ] && [ -z "${seen[$uuid]:-}" ]; then
+      seen["$uuid"]=1
+      chosen["$uuid"]="$commit"
+    fi
+  done < <(git rev-list "${trunk_ref_name}..HEAD" 2>/dev/null || true)
+
+  for uuid in "${!chosen[@]}"; do
+    commit="${chosen[$uuid]}"
+    sort_key="$(git rev-list --count "${trunk_ref_name}..${commit}" 2>/dev/null || echo 0)"
+    printf '%s|%s|%s\n' "$uuid" "$commit" "$sort_key"
+  done | sort -t'|' -k3 -n
+}
+
+expected_base_for_tagged_commit() {
+  local commit="$1"
+  local trunk_ref_name="$2"
+  local prefix line uuid tagged_commit sort_key prev_commit=""
+
+  prefix="$(stack_prefix)"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    IFS='|' read -r uuid tagged_commit sort_key <<< "$line"
+    if [ "$tagged_commit" = "$commit" ]; then
+      if [ -z "$prev_commit" ]; then
+        trunk_sha
+      else
+        echo "$prev_commit"
+      fi
+      return
+    fi
+    prev_commit="$tagged_commit"
+  done < <(collect_tagged_commits "$trunk_ref_name" "$prefix")
+  trunk_sha
+}
