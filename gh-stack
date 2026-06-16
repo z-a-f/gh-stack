@@ -2,27 +2,37 @@
 set -euo pipefail
 
 STACK_MARKER="## Stack"
+GH_STACK_TRAILER="Gh-Stack-Id"
+REBASE_STATE_FILE=".git/gh-stack-rebase"
 
-GH_USER_CACHE=""
+GH_USER_CACHE="${GH_USER_CACHE:-}"
 
 usage() {
   cat <<'EOF'
 gh stack — create and submit stacked pull requests
 
 Usage:
-  gh stack              Create a stack entry (base/head branch pair) at HEAD
-  gh stack submit       Push branches, create PRs, rename branches to PR numbers
-  gh stack -h, --help   Show this help
+  gh stack                    Create a stack entry (base/head branch pair) at HEAD
+  gh stack submit             Push branches, create PRs, rename branches to PR numbers
+  gh stack rebase [flags]     Rebase the stack onto updated parents
+  gh stack sync [flags]       Fetch, rebase, push, and report PR state
+  gh stack view [--json]      Show stack status
+  gh stack doctor [--fix]       Verify stack integrity (optionally repair)
+  gh stack unstack [--local]  Remove stack branches (commits and trailers kept)
+  gh stack -h, --help         Show this help
 
-Workflow:
-  1. Make commits on top of the default branch
-  2. Run `gh stack` to snapshot the current commit range
-  3. Make more commits and run `gh stack` again for the next layer
-  4. Run `gh stack submit` to push, open PRs, and rename branches
+Rebase flags:
+  --upstack       Rebase from current entry to top
+  --downstack     Rebase from bottom to current entry
+  --continue      Continue after resolving conflicts
+  --abort         Abort rebase and restore branches
+  --remote <name> Remote to fetch from (rebase/sync)
 
-Branch naming:
-  Before submit:  gh/<username>/local-<N>/base and .../head
-  After submit:   gh/<username>/<PR#>/base and .../head
+Sync flags:
+  --remote <name> Remote to fetch/push
+  --prune         Delete local branches for merged PRs
+
+Each stack entry head commit carries a Gh-Stack-Id trailer (UUID) for recovery.
 EOF
 }
 
@@ -33,6 +43,10 @@ die() {
 
 info() {
   echo "✓ $*" >&2
+}
+
+warn() {
+  echo "⚠ $*" >&2
 }
 
 require_git_repo() {
@@ -68,6 +82,18 @@ trunk_ref() {
   fi
 }
 
+trunk_sha() {
+  local ref
+  ref="$(trunk_ref)"
+  if git rev-parse --verify "$ref" >/dev/null 2>&1; then
+    git rev-parse "$ref"
+  else
+    local trunk
+    trunk="$(trunk_branch)"
+    git rev-parse "$trunk" 2>/dev/null || die "cannot resolve trunk ref"
+  fi
+}
+
 remote_name() {
   local remote
   remote="$(git config --get remote.pushDefault 2>/dev/null || true)"
@@ -78,12 +104,38 @@ remote_name() {
   echo "origin"
 }
 
+current_branch() {
+  git branch --show-current 2>/dev/null || true
+}
+
 stack_prefix() {
   echo "gh/$(gh_user)"
 }
 
+gen_uuid() {
+  if command -v uuidgen >/dev/null 2>&1; then
+    uuidgen | tr '[:upper:]' '[:lower:]'
+  else
+    tr '[:upper:]' '[:lower:]' < /proc/sys/kernel/random/uuid
+  fi
+}
+
+commit_stack_id() {
+  local commitish="$1"
+  local id
+  id="$(git show -s --format="%(trailers:key=${GH_STACK_TRAILER},valueonly)" "$commitish" 2>/dev/null || true)"
+  id="${id//$'\n'/}"
+  id="${id#"${id%%[![:space:]]*}"}"
+  id="${id%"${id##*[![:space:]]}"}"
+  echo "$id"
+}
+
+tag_head_with_id() {
+  local uuid="$1"
+  git -c trailer.ifexists=replace commit --amend --no-edit --trailer "${GH_STACK_TRAILER}:${uuid}"
+}
+
 url_encode_branch() {
-  # GitHub REST API expects slashes encoded in branch path segments.
   echo "$1" | sed 's|/|%2F|g'
 }
 
@@ -150,6 +202,12 @@ find_base_commit() {
       echo "$commit"
       return 0
     fi
+    local cid
+    cid="$(commit_stack_id "$commit")"
+    if [ -n "$cid" ]; then
+      echo "$commit"
+      return 0
+    fi
   done < <(git rev-list HEAD)
 
   fallback_base_commit "$trunk_ref_name"
@@ -182,6 +240,317 @@ fallback_base_commit() {
   die "cannot determine stack base; fetch origin/${trunk_branch_name} or work on a branch ahead of ${trunk_branch_name}"
 }
 
+list_entries() {
+  local prefix trunk_ref_name raw_lines
+  prefix="$(stack_prefix)"
+  trunk_ref_name="$(trunk_ref)"
+  raw_lines=""
+
+  local head_branch id_part base_branch head_sha base_sha uuid sort_key
+  while IFS= read -r head_branch; do
+    [ -z "$head_branch" ] && continue
+    id_part="$(extract_entry_id "$prefix" "$head_branch")"
+    base_branch="${prefix}/${id_part}/base"
+    if ! git rev-parse --verify "$base_branch" >/dev/null 2>&1; then
+      die "missing base branch for ${head_branch}"
+    fi
+    head_sha="$(git rev-parse "$head_branch")"
+    base_sha="$(git rev-parse "$base_branch")"
+    uuid="$(commit_stack_id "$head_sha")"
+    sort_key="$(git rev-list --count "${trunk_ref_name}..${head_sha}" 2>/dev/null || echo 0)"
+    raw_lines+="${id_part}|${head_branch}|${base_branch}|${head_sha}|${base_sha}|${uuid}|${sort_key}"$'\n'
+  done < <(git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true)
+
+  if [ -n "$raw_lines" ]; then
+    printf '%s' "$raw_lines" | sort -t'|' -k7 -n
+  fi
+}
+
+load_entry_arrays() {
+  local -n _ids=$1
+  local -n _head_branches=$2
+  local -n _base_branches=$3
+  local -n _head_shas=$4
+  local -n _base_shas=$5
+  local -n _uuids=$6
+
+  _ids=()
+  _head_branches=()
+  _base_branches=()
+  _head_shas=()
+  _base_shas=()
+  _uuids=()
+
+  local line id hb bb hs bs uuid sk
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    IFS='|' read -r id hb bb hs bs uuid sk <<< "$line"
+    _ids+=("$id")
+    _head_branches+=("$hb")
+    _base_branches+=("$bb")
+    _head_shas+=("$hs")
+    _base_shas+=("$bs")
+    _uuids+=("$uuid")
+  done < <(list_entries)
+}
+
+find_commit_with_stack_id() {
+  local uuid="$1"
+  local upto="$2"
+  local from="${3:-}"
+  local commit cid
+
+  if [ -n "$from" ]; then
+  while IFS= read -r commit; do
+    [ -z "$commit" ] && continue
+    cid="$(commit_stack_id "$commit")"
+    if [ "$cid" = "$uuid" ]; then
+      echo "$commit"
+      return 0
+    fi
+  done < <(git rev-list "${from}..${upto}" 2>/dev/null || true)
+  else
+    cid="$(commit_stack_id "$upto")"
+    if [ "$cid" = "$uuid" ]; then
+      echo "$(git rev-parse "$upto")"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+entry_pr_state() {
+  local head_branch="$1"
+  gh pr view "$head_branch" --json state --jq .state 2>/dev/null || echo ""
+}
+
+entry_is_merged() {
+  [ "$(entry_pr_state "$1")" = "MERGED" ]
+}
+
+expected_base_for_index() {
+  local idx="$1"
+  local -n heads_ref=$2
+  local -n shas_ref=$3
+  local trunk parent_idx
+
+  trunk="$(trunk_sha)"
+  if [ "$idx" -eq 0 ]; then
+    echo "$trunk"
+    return
+  fi
+
+  parent_idx=$((idx - 1))
+  while [ "$parent_idx" -ge 0 ]; do
+    if entry_is_merged "${heads_ref[$parent_idx]}"; then
+      echo "$trunk"
+      return
+    fi
+    echo "${shas_ref[$parent_idx]}"
+    return
+  done
+  echo "$trunk"
+}
+
+entry_needs_rebase() {
+  local idx="$1"
+  local -n bases_ref=$2
+  local -n heads_ref=$3
+  local -n shas_ref=$4
+  local expected
+
+  if entry_is_merged "${heads_ref[$idx]}"; then
+    return 1
+  fi
+
+  expected="$(expected_base_for_index "$idx" "$3" "$4")"
+  [ "${bases_ref[$idx]}" != "$expected" ]
+}
+
+save_rebase_state() {
+  local start_idx="$1"
+  local current_idx="$2"
+  local -n _ids=$3
+  local -n _head_branches=$4
+  local -n _base_branches=$5
+  local -n _head_shas=$6
+  local -n _base_shas=$7
+  local -n _uuids=$8
+  local orig_branch="$9"
+  local i
+
+  {
+    echo "start_idx=${start_idx}"
+    echo "current_idx=${current_idx}"
+    echo "orig_branch=${orig_branch}"
+    for i in "${!_ids[@]}"; do
+      printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+        "${_ids[$i]}" "${_head_branches[$i]}" "${_base_branches[$i]}" \
+        "${_head_shas[$i]}" "${_base_shas[$i]}" "${_uuids[$i]}" \
+        "${_head_shas[$i]}" "${_base_shas[$i]}"
+    done
+  } > "$REBASE_STATE_FILE"
+}
+
+restore_rebase_state() {
+  local line i=0
+  local id hb bb hs bs uuid ohs obs
+
+  if [ ! -f "$REBASE_STATE_FILE" ]; then
+    return 0
+  fi
+
+  while IFS= read -r line; do
+  case "$line" in
+    start_idx=*|current_idx=*|orig_branch=*) ;;
+    *)
+      IFS='|' read -r id hb bb hs bs uuid ohs obs <<< "$line"
+      if git show-ref --verify --quiet "refs/heads/${hb}"; then
+        git branch -f "$hb" "$ohs"
+      fi
+      if git show-ref --verify --quiet "refs/heads/${bb}"; then
+        git branch -f "$bb" "$obs"
+      fi
+      ;;
+  esac
+  done < "$REBASE_STATE_FILE"
+  rm -f "$REBASE_STATE_FILE"
+}
+
+finish_rebase_entry() {
+  local head_branch="$1"
+  local base_branch="$2"
+  local expected_base="$3"
+  local uuid="$4"
+  local new_head
+
+  if [ -n "$uuid" ]; then
+    new_head="$(find_commit_with_stack_id "$uuid" HEAD "$expected_base" || true)"
+    if [ -z "$new_head" ]; then
+      new_head="$(git rev-parse HEAD)"
+    fi
+  else
+    new_head="$(git rev-parse HEAD)"
+  fi
+
+  git branch -f "$head_branch" "$new_head"
+  git branch -f "$base_branch" "$expected_base"
+  echo "$new_head"
+}
+
+cascade_rebase() {
+  local start_idx="${1:-0}"
+  local end_idx="${2:--1}"
+  local orig_branch
+  local -a ent_ids ent_head_branches ent_base_branches ent_head_shas ent_base_shas ent_uuids
+  local i expected_base old_base head_branch base_branch uuid new_head parent_head
+
+  load_entry_arrays ent_ids ent_head_branches ent_base_branches ent_head_shas ent_base_shas ent_uuids
+
+  if [ "${#ent_ids[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  if [ "$end_idx" -lt 0 ]; then
+    end_idx=$((${#ent_ids[@]} - 1))
+  fi
+
+  orig_branch="$(current_branch)"
+  parent_head=""
+
+  for ((i=0; i<${#ent_ids[@]}; i++)); do
+    if [ "$i" -lt "$start_idx" ]; then
+      if entry_is_merged "${ent_head_branches[$i]}"; then
+        parent_head="$(trunk_sha)"
+      else
+        parent_head="${ent_head_shas[$i]}"
+      fi
+      continue
+    fi
+    if [ "$i" -gt "$end_idx" ]; then
+      break
+    fi
+
+    head_branch="${ent_head_branches[$i]}"
+    base_branch="${ent_base_branches[$i]}"
+    old_base="${ent_base_shas[$i]}"
+    uuid="${ent_uuids[$i]}"
+
+    if entry_is_merged "$head_branch"; then
+      info "Skipping merged entry ${ent_ids[$i]}"
+      parent_head="$(trunk_sha)"
+      continue
+    fi
+
+    expected_base="$(expected_base_for_index "$i" ent_head_branches ent_head_shas)"
+    if [ "$i" -gt 0 ] && [ -n "$parent_head" ]; then
+      expected_base="$parent_head"
+    fi
+
+    if [ "$old_base" = "$expected_base" ]; then
+      if [ -n "$uuid" ]; then
+        new_head="$(find_commit_with_stack_id "$uuid" "${ent_head_shas[$i]}" "$old_base" || true)"
+        if [ -n "$new_head" ] && [ "$new_head" = "${ent_head_shas[$i]}" ]; then
+          parent_head="${ent_head_shas[$i]}"
+          continue
+        fi
+      else
+        parent_head="${ent_head_shas[$i]}"
+        continue
+      fi
+    fi
+
+    git checkout "$head_branch" 2>/dev/null || git checkout -B "$head_branch" "${ent_head_shas[$i]}"
+    if ! git rebase --onto "$expected_base" "$old_base"; then
+      save_rebase_state "$start_idx" "$i" ent_ids ent_head_branches ent_base_branches ent_head_shas ent_base_shas ent_uuids "$orig_branch"
+      echo "✗ Rebase conflict in ${head_branch}" >&2
+      git diff --name-only --diff-filter=U >&2 || true
+      exit 3
+    fi
+
+    new_head="$(finish_rebase_entry "$head_branch" "$base_branch" "$expected_base" "$uuid")"
+    ent_head_shas[$i]="$new_head"
+    ent_base_shas[$i]="$expected_base"
+    parent_head="$new_head"
+    info "Rebased ${ent_ids[$i]} onto $(git rev-parse --short "$expected_base")"
+  done
+
+  if [ -n "$orig_branch" ] && git show-ref --verify --quiet "refs/heads/${orig_branch}"; then
+    git checkout "$orig_branch" >/dev/null 2>&1 || true
+  fi
+}
+
+rebase_range_for_flags() {
+  local mode="$1"
+  local -a ids head_branches base_branches head_shas base_shas uuids
+  local cur idx start=0 end=-1 found=false
+
+  load_entry_arrays ids head_branches base_branches head_shas base_shas uuids
+  if [ "${#ids[@]}" -eq 0 ]; then
+    die "no stack entries found"
+  fi
+
+  cur="$(current_branch)"
+  for idx in "${!head_branches[@]}"; do
+    if [ "${head_branches[$idx]}" = "$cur" ] || [ "${base_branches[$idx]}" = "$cur" ]; then
+      found=true
+      break
+    fi
+  done
+
+  if ! $found; then
+    idx=$((${#ids[@]} - 1))
+  fi
+
+  case "$mode" in
+    upstack) start="$idx"; end=$((${#ids[@]} - 1)) ;;
+    downstack) start=0; end="$idx" ;;
+    *) start=0; end=$((${#ids[@]} - 1)) ;;
+  esac
+
+  echo "${start} ${end}"
+}
+
 repo_slug() {
   gh repo view --json nameWithOwner --jq .nameWithOwner
 }
@@ -201,6 +570,29 @@ rename_local_branch() {
   if git show-ref --verify --quiet "refs/heads/${old_name}"; then
     git branch -m "$old_name" "$new_name"
   fi
+}
+
+push_stack_branches() {
+  local remote="$1"
+  local -a ids head_branches base_branches head_shas base_shas uuids
+  local -a push_refs=()
+  local i
+
+  load_entry_arrays ids head_branches base_branches head_shas base_shas uuids
+  for i in "${!base_branches[@]}"; do
+    if entry_is_merged "${head_branches[$i]}"; then
+      continue
+    fi
+    push_refs+=("${base_branches[$i]}")
+    push_refs+=("${head_branches[$i]}")
+  done
+
+  if [ "${#push_refs[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  info "Pushing ${#push_refs[@]} branches to ${remote}..."
+  git push --atomic --force-with-lease "$remote" "${push_refs[@]}"
 }
 
 build_stack_section() {
@@ -245,15 +637,67 @@ append_stack_to_body() {
   fi
 }
 
+collect_tagged_commits() {
+  local trunk_ref_name="$1"
+  local prefix="$2"
+  declare -A seen=()
+  local commit uuid
+
+  while IFS= read -r commit; do
+    [ -z "$commit" ] && continue
+    uuid="$(commit_stack_id "$commit")"
+    if [ -n "$uuid" ] && [ -z "${seen[$uuid]:-}" ]; then
+      seen["$uuid"]=1
+      local sort_key
+      sort_key="$(git rev-list --count "${trunk_ref_name}..${commit}" 2>/dev/null || echo 0)"
+      printf '%s|%s|%s\n' "$uuid" "$commit" "$sort_key"
+    fi
+  done < <(
+    {
+      git rev-list "${trunk_ref_name}..HEAD" 2>/dev/null || true
+      git for-each-ref --format='%(objectname)' "refs/heads/${prefix}/*/head" 2>/dev/null || true
+    } | sort -u
+  ) | sort -t'|' -k3 -n
+}
+
+expected_base_for_tagged_commit() {
+  local commit="$1"
+  local trunk_ref_name="$2"
+  local prefix line uuid tagged_commit sort_key prev_commit=""
+
+  prefix="$(stack_prefix)"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    IFS='|' read -r uuid tagged_commit sort_key <<< "$line"
+    if [ "$tagged_commit" = "$commit" ]; then
+      if [ -z "$prev_commit" ]; then
+        trunk_sha
+      else
+        echo "$prev_commit"
+      fi
+      return
+    fi
+    prev_commit="$tagged_commit"
+  done < <(collect_tagged_commits "$trunk_ref_name" "$prefix")
+  trunk_sha
+}
+
 cmd_create() {
   require_git_repo
 
-  local prefix trunk_ref_name base_commit num base_branch head_branch
+  local prefix trunk_ref_name base_commit num base_branch head_branch uuid existing_id
 
   prefix="$(stack_prefix)"
   trunk_ref_name="$(trunk_ref)"
+
+  existing_id="$(commit_stack_id HEAD)"
+  if [ -n "$existing_id" ]; then
+    die "current commit is already the head of entry ${existing_id}"
+  fi
+
   base_commit="$(find_base_commit "$prefix" "$trunk_ref_name")"
   num="$(next_local_num "$prefix")"
+  uuid="$(gen_uuid)"
 
   base_branch="${prefix}/local-${num}/base"
   head_branch="${prefix}/local-${num}/head"
@@ -265,10 +709,12 @@ cmd_create() {
     die "branch already exists: ${head_branch}"
   fi
 
+  tag_head_with_id "$uuid"
   git branch "$base_branch" "$base_commit"
   git branch "$head_branch" HEAD
 
   info "Created stack entry local-${num}"
+  echo "  id:   ${uuid}" >&2
   echo "  base: ${base_branch} @ $(git rev-parse --short "$base_commit")" >&2
   echo "  head: ${head_branch} @ $(git rev-parse --short HEAD)" >&2
 }
@@ -276,67 +722,29 @@ cmd_create() {
 cmd_submit() {
   require_git_repo
 
-  local prefix trunk_ref_name remote repo
-  local -a entry_ids=()
-  local -a head_branches=()
-  local -a base_branches=()
-  local -a head_shas=()
-  local -a base_shas=()
-  local -a pr_numbers=()
-  local -a pr_titles=()
-  local -a pr_bodies=()
+  local prefix remote repo
+  local -a entry_ids head_branches base_branches head_shas base_shas uuids
+  local -a pr_numbers pr_titles pr_bodies
+  local i id head_branch base_branch head_sha base_sha pr_num title body pr_url commit_count
 
   prefix="$(stack_prefix)"
-  trunk_ref_name="$(trunk_ref)"
   remote="$(remote_name)"
   repo="$(repo_slug)"
 
-  local line id_part head_branch base_branch head_sha base_sha sort_key
-  while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    IFS='|' read -r id_part head_branch base_branch head_sha base_sha sort_key <<< "$line"
-    entry_ids+=("$id_part")
-    head_branches+=("$head_branch")
-    base_branches+=("$base_branch")
-    head_shas+=("$head_sha")
-    base_shas+=("$base_sha")
-  done < <(
-    while IFS= read -r head_branch; do
-      [ -z "$head_branch" ] && continue
-      id_part="$(extract_entry_id "$prefix" "$head_branch")"
-      base_branch="${prefix}/${id_part}/base"
-      if ! git rev-parse --verify "$base_branch" >/dev/null 2>&1; then
-        die "missing base branch for ${head_branch}"
-      fi
-      head_sha="$(git rev-parse "$head_branch")"
-      base_sha="$(git rev-parse "$base_branch")"
-      sort_key="$(git rev-list --count "${trunk_ref_name}..${head_sha}" 2>/dev/null || echo 0)"
-      printf '%s|%s|%s|%s|%s|%s\n' "$id_part" "$head_branch" "$base_branch" "$head_sha" "$base_sha" "$sort_key"
-    done < <(git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true) \
-      | sort -t'|' -k6 -n
-  )
+  load_entry_arrays entry_ids head_branches base_branches head_shas base_shas uuids
 
   if [ "${#entry_ids[@]}" -eq 0 ]; then
     die "no stack entries found under ${prefix}"
   fi
 
-  local -a push_refs=()
-  local i
-  for i in "${!base_branches[@]}"; do
-    push_refs+=("${base_branches[$i]}")
-    push_refs+=("${head_branches[$i]}")
-  done
-
-  info "Pushing ${#push_refs[@]} branches to ${remote}..."
-  git push --atomic --force-with-lease "$remote" "${push_refs[@]}"
+  push_stack_branches "$remote"
 
   for i in "${!entry_ids[@]}"; do
-    local id="${entry_ids[$i]}"
-    local head_branch="${head_branches[$i]}"
-    local base_branch="${base_branches[$i]}"
-    local head_sha="${head_shas[$i]}"
-    local base_sha="${base_shas[$i]}"
-    local pr_num title body pr_url commit_count
+    id="${entry_ids[$i]}"
+    head_branch="${head_branches[$i]}"
+    base_branch="${base_branches[$i]}"
+    head_sha="${head_shas[$i]}"
+    base_sha="${base_shas[$i]}"
 
     if [[ "$id" =~ ^local- ]]; then
       commit_count="$(git rev-list --count "${base_sha}..${head_sha}")"
@@ -366,8 +774,8 @@ cmd_submit() {
   done
 
   for i in "${!entry_ids[@]}"; do
-    local id="${entry_ids[$i]}"
-    local pr_num="${pr_numbers[$i]}"
+    id="${entry_ids[$i]}"
+    pr_num="${pr_numbers[$i]}"
     local old_base="${base_branches[$i]}"
     local old_head="${head_branches[$i]}"
     local new_base="${prefix}/${pr_num}/base"
@@ -387,14 +795,14 @@ cmd_submit() {
 
   local -a stack_lines=()
   for i in "${!pr_numbers[@]}"; do
-    local pr_num="${pr_numbers[$i]}"
+    pr_num="${pr_numbers[$i]}"
     local merged
     merged="$(gh pr view "$pr_num" --json state --jq 'if .state == "MERGED" then "true" else "false" end')"
     stack_lines+=("${pr_num}"$'\t'"${pr_titles[$i]}"$'\t'"${merged}")
   done
 
   for i in "${!pr_numbers[@]}"; do
-    local pr_num="${pr_numbers[$i]}"
+    pr_num="${pr_numbers[$i]}"
     local stack_section new_body
     stack_section="$(build_stack_section "$pr_num" "${stack_lines[@]}")"
     new_body="$(append_stack_to_body "${pr_bodies[$i]}" "$stack_section")"
@@ -402,6 +810,445 @@ cmd_submit() {
   done
 
   info "Submitted ${#pr_numbers[@]} pull request(s)"
+}
+
+cmd_doctor() {
+  require_git_repo
+
+  local fix=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --fix) fix=true; shift ;;
+      *) die "unknown flag: $1" ;;
+    esac
+  done
+
+  local prefix trunk_ref_name issues=0
+  local uuid commit sort_key line expected_base
+  declare -A uuid_commits=()
+  declare -A uuid_to_head_branch=()
+  declare -A head_branch_sha=()
+  declare -A seen_head_branches=()
+
+  prefix="$(stack_prefix)"
+  trunk_ref_name="$(trunk_ref)"
+
+  local head_branch id_part base_branch head_sha base_sha
+  while IFS= read -r head_branch; do
+    [ -z "$head_branch" ] && continue
+    seen_head_branches["$head_branch"]=1
+    id_part="$(extract_entry_id "$prefix" "$head_branch")"
+    base_branch="${prefix}/${id_part}/base"
+    head_sha="$(git rev-parse "$head_branch" 2>/dev/null || true)"
+    head_branch_sha["$head_branch"]="$head_sha"
+    uuid="$(commit_stack_id "$head_sha")"
+    if [ -n "$uuid" ]; then
+      if [ -n "${uuid_to_head_branch[$uuid]:-}" ]; then
+        echo "✗ duplicate head branches for UUID ${uuid}" >&2
+        issues=$((issues + 1))
+      fi
+      uuid_to_head_branch["$uuid"]="$head_branch"
+    fi
+    if git rev-parse --verify "$base_branch" >/dev/null 2>&1; then
+      base_sha="$(git rev-parse "$base_branch")"
+    else
+      echo "✗ missing base branch for ${head_branch}" >&2
+      issues=$((issues + 1))
+      if $fix; then
+        expected_base="$(expected_base_for_tagged_commit "$head_sha" "$trunk_ref_name")"
+        git branch "${prefix}/${id_part}/base" "$expected_base"
+        info "Created missing ${prefix}/${id_part}/base"
+      fi
+    fi
+  done < <(git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true)
+
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    IFS='|' read -r uuid commit sort_key <<< "$line"
+    if [ -n "${uuid_commits[$uuid]:-}" ]; then
+      echo "✗ duplicate UUID ${uuid} on multiple commits" >&2
+      issues=$((issues + 1))
+      continue
+    fi
+    uuid_commits["$uuid"]="$commit"
+
+    expected_base="$(expected_base_for_tagged_commit "$commit" "$trunk_ref_name")"
+    local hb="${uuid_to_head_branch[$uuid]:-}"
+    local id num base_b
+
+    if [ -z "$hb" ]; then
+      echo "✗ untracked tagged commit ${uuid} @ $(git rev-parse --short "$commit") (no head branch)" >&2
+      issues=$((issues + 1))
+      if $fix; then
+        num="$(next_local_num "$prefix")"
+        base_b="${prefix}/local-${num}/base"
+        hb="${prefix}/local-${num}/head"
+        git branch "$base_b" "$expected_base"
+        git branch "$hb" "$commit"
+        head_branch_sha["$hb"]="$commit"
+        uuid_to_head_branch["$uuid"]="$hb"
+        info "Created ${hb} and ${base_b}"
+      fi
+      continue
+    fi
+
+    local current_sha
+    current_sha="$(git rev-parse "$hb" 2>/dev/null || true)"
+    if [ "$current_sha" != "$commit" ]; then
+      echo "✗ stale head branch ${hb} (points to ${current_sha:-none}, tag at ${commit})" >&2
+      issues=$((issues + 1))
+      if $fix; then
+        git branch -f "$hb" "$commit"
+        head_branch_sha["$hb"]="$commit"
+        info "Repointed ${hb}"
+      fi
+    fi
+
+    id="$(extract_entry_id "$prefix" "$hb")"
+    base_b="${prefix}/${id}/base"
+    if git rev-parse --verify "$base_b" >/dev/null 2>&1; then
+      base_sha="$(git rev-parse "$base_b")"
+      if [ "$base_sha" != "$expected_base" ]; then
+        echo "✗ misaligned base ${base_b} (expected $(git rev-parse --short "$expected_base"))" >&2
+        issues=$((issues + 1))
+        if $fix; then
+          git branch -f "$base_b" "$expected_base"
+          info "Repointed ${base_b}"
+        fi
+      fi
+    fi
+
+    local tip_uuid current_tip_sha
+    current_tip_sha="$(git rev-parse "$hb" 2>/dev/null || true)"
+    tip_uuid="$(commit_stack_id "$current_tip_sha")"
+    if [ -z "$tip_uuid" ]; then
+      echo "⚠ head branch ${hb} has no ${GH_STACK_TRAILER} trailer" >&2
+      issues=$((issues + 1))
+    fi
+  done < <(collect_tagged_commits "$trunk_ref_name" "$prefix")
+
+  while IFS= read -r head_branch; do
+    [ -z "$head_branch" ] && continue
+    local current_sha
+    current_sha="$(git rev-parse "$head_branch" 2>/dev/null || true)"
+    uuid="$(commit_stack_id "$current_sha")"
+    if [ -z "$uuid" ]; then
+      echo "⚠ head branch ${head_branch} missing ${GH_STACK_TRAILER} trailer" >&2
+      issues=$((issues + 1))
+    elif [ -z "${uuid_commits[$uuid]:-}" ]; then
+      echo "✗ orphaned head branch ${head_branch} (no matching tagged commit in range)" >&2
+      issues=$((issues + 1))
+    fi
+  done < <(git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true)
+
+  if [ "$issues" -eq 0 ]; then
+    info "Stack is healthy"
+    return 0
+  fi
+
+  if $fix; then
+    warn "${issues} issue(s) found; applied fixes where possible — re-run doctor"
+  else
+    warn "${issues} issue(s) found — run 'gh stack doctor --fix' to repair"
+  fi
+  exit 1
+}
+
+cmd_rebase() {
+  require_git_repo
+
+  local mode="all" action="run" remote=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --upstack) mode="upstack"; shift ;;
+      --downstack) mode="downstack"; shift ;;
+      --continue) action="continue"; shift ;;
+      --abort) action="abort"; shift ;;
+      --remote) remote="${2:-}"; shift 2 ;;
+      *) die "unknown flag: $1" ;;
+    esac
+  done
+
+  if [ -n "$remote" ]; then
+    git fetch "$remote"
+  fi
+
+  if [ "$action" = "abort" ]; then
+    if [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; then
+      git rebase --abort || true
+    fi
+    restore_rebase_state
+    info "Rebase aborted"
+    return 0
+  fi
+
+  if [ "$action" = "continue" ]; then
+    if [ ! -f "$REBASE_STATE_FILE" ]; then
+      die "no rebase in progress"
+    fi
+    local start_idx current_idx orig_branch line
+    start_idx=0
+    current_idx=0
+    orig_branch=""
+    while IFS= read -r line; do
+      case "$line" in
+        start_idx=*) start_idx="${line#start_idx=}" ;;
+        current_idx=*) current_idx="${line#current_idx=}" ;;
+        orig_branch=*) orig_branch="${line#orig_branch=}" ;;
+      esac
+    done < "$REBASE_STATE_FILE"
+
+    if [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; then
+      if ! git rebase --continue; then
+        exit 3
+      fi
+    fi
+
+    local -a ids head_branches base_branches head_shas base_shas uuids
+    load_entry_arrays ids head_branches base_branches head_shas base_shas uuids
+    local expected_base uuid new_head
+    expected_base="$(expected_base_for_index "$current_idx" head_branches head_shas)"
+    uuid="${uuids[$current_idx]}"
+    new_head="$(finish_rebase_entry "${head_branches[$current_idx]}" "${base_branches[$current_idx]}" "$expected_base" "$uuid")"
+    head_shas[$current_idx]="$new_head"
+    base_shas[$current_idx]="$expected_base"
+    rm -f "$REBASE_STATE_FILE"
+
+    local end_idx=$((${#ids[@]} - 1))
+    cascade_rebase $((current_idx + 1)) "$end_idx"
+
+    if [ -n "$orig_branch" ] && git show-ref --verify --quiet "refs/heads/${orig_branch}"; then
+      git checkout "$orig_branch" >/dev/null 2>&1 || true
+    fi
+    info "Rebase continued"
+    return 0
+  fi
+
+  local range start end
+  range="$(rebase_range_for_flags "$mode")"
+  start="${range%% *}"
+  end="${range#* }"
+  cascade_rebase "$start" "$end"
+  info "Stack rebased"
+}
+
+cmd_sync() {
+  require_git_repo
+
+  local remote prune=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --remote) remote="${2:-}"; shift 2 ;;
+      --prune) prune=true; shift ;;
+      *) die "unknown flag: $1" ;;
+    esac
+  done
+
+  if [ -z "$remote" ]; then
+    remote="$(remote_name)"
+  fi
+
+  local trunk trunk_ref_name trunk_remote_sha local_trunk_sha
+  trunk="$(trunk_branch)"
+  trunk_ref_name="$(trunk_ref)"
+
+  info "Fetching from ${remote}..."
+  git fetch "$remote"
+
+  if git rev-parse --verify "${remote}/${trunk}" >/dev/null 2>&1; then
+    trunk_remote_sha="$(git rev-parse "${remote}/${trunk}")"
+    if git show-ref --verify --quiet "refs/heads/${trunk}"; then
+      local_trunk_sha="$(git rev-parse "${trunk}")"
+      if [ "$trunk_remote_sha" = "$local_trunk_sha" ]; then
+        info "Trunk ${trunk} is up to date"
+      elif git merge-base --is-ancestor "$local_trunk_sha" "$trunk_remote_sha"; then
+        git branch -f "$trunk" "$trunk_remote_sha"
+        info "Trunk ${trunk} fast-forwarded to $(git rev-parse --short "$trunk_remote_sha")"
+      else
+        warn "Trunk ${trunk} has diverged from ${remote}/${trunk}"
+      fi
+    fi
+  fi
+
+  local -a ids head_branches base_branches head_shas base_shas uuids
+  load_entry_arrays ids head_branches base_branches head_shas base_shas uuids
+
+  local needs=false i
+  for i in "${!ids[@]}"; do
+    if entry_needs_rebase "$i" base_shas head_branches head_shas; then
+      needs=true
+      break
+    fi
+  done
+
+  if $needs; then
+    cascade_rebase 0 -1
+  fi
+
+  push_stack_branches "$remote"
+
+  for i in "${!ids[@]}"; do
+    local state pr_num
+    state="$(entry_pr_state "${head_branches[$i]}")"
+    pr_num="$(gh pr view "${head_branches[$i]}" --json number --jq .number 2>/dev/null || echo "?")"
+    if [ "$state" = "MERGED" ]; then
+      info "PR #${pr_num} (${ids[$i]}) — merged"
+      if $prune; then
+        git branch -D "${base_branches[$i]}" 2>/dev/null || true
+        git branch -D "${head_branches[$i]}" 2>/dev/null || true
+        info "Pruned ${head_branches[$i]}"
+      fi
+    elif [ -n "$state" ]; then
+      info "PR #${pr_num} (${ids[$i]}) — ${state,,}"
+    else
+      info "${ids[$i]} — no PR"
+    fi
+  done
+
+  info "Stack synced"
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/}"
+  printf '%s' "$s"
+}
+
+cmd_view() {
+  require_git_repo
+
+  local json=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) json=true; shift ;;
+      *) die "unknown flag: $1" ;;
+    esac
+  done
+
+  local prefix trunk cur
+  local -a ids head_branches base_branches head_shas base_shas uuids
+  prefix="$(stack_prefix)"
+  trunk="$(trunk_branch)"
+  cur="$(current_branch)"
+
+  load_entry_arrays ids head_branches base_branches head_shas base_shas uuids
+
+  if ! $json; then
+    echo "Stack under ${prefix} (trunk: ${trunk})" >&2
+    echo "" >&2
+  fi
+
+  if $json; then
+    local branches_json="" first=true
+    local i id hb bb hs bs uuid needs pr_json state pr_num url is_cur is_merged icon
+
+    for i in "${!ids[@]}"; do
+      id="${ids[$i]}"
+      hb="${head_branches[$i]}"
+      bb="${base_branches[$i]}"
+      hs="${head_shas[$i]}"
+      bs="${base_shas[$i]}"
+      uuid="${uuids[$i]}"
+      needs=false
+      if entry_needs_rebase "$i" base_shas head_branches head_shas; then
+        needs=true
+      fi
+      is_cur=false
+      [ "$cur" = "$hb" ] || [ "$cur" = "$bb" ] && is_cur=true
+      state="$(entry_pr_state "$hb")"
+      is_merged=false
+      [ "$state" = "MERGED" ] && is_merged=true
+      pr_json="null"
+      pr_num="$(gh pr view "$hb" --json number --jq .number 2>/dev/null || true)"
+      if [ -n "$pr_num" ]; then
+        url="$(gh pr view "$hb" --json url --jq .url 2>/dev/null || true)"
+        pr_json="{\"number\":${pr_num},\"url\":\"$(json_escape "$url")\",\"state\":\"$(json_escape "$state")\"}"
+      fi
+      $first || branches_json+=","
+      first=false
+      branches_json+="{\"name\":\"$(json_escape "$hb")\",\"id\":\"$(json_escape "$id")\",\"uuid\":\"$(json_escape "$uuid")\",\"head\":\"${hs}\",\"base\":\"${bs}\",\"isCurrent\":${is_cur},\"isMerged\":${is_merged},\"needsRebase\":${needs},\"pr\":${pr_json}}"
+    done
+    printf '{"trunk":"%s","prefix":"%s","currentBranch":"%s","branches":[%s]}\n' \
+      "$(json_escape "$trunk")" "$(json_escape "$prefix")" "$(json_escape "$cur")" "$branches_json"
+    return 0
+  fi
+
+  local i id hb state pr_num needs marker icon
+  for i in "${!ids[@]}"; do
+    id="${ids[$i]}"
+    hb="${head_branches[$i]}"
+    state="$(entry_pr_state "$hb")"
+    pr_num="$(gh pr view "$hb" --json number --jq .number 2>/dev/null || true)"
+    needs=false
+    entry_needs_rebase "$i" base_shas head_branches head_shas && needs=true
+  marker=""
+    [ "$cur" = "$hb" ] || [ "$cur" = "${base_branches[$i]}" ] && marker=" ←"
+    if [ "$state" = "MERGED" ]; then
+      icon="✅"
+    else
+      icon="🔲"
+    fi
+    if [ -n "$pr_num" ]; then
+      echo "${icon} #${pr_num} ${id} (${hb})${marker}" >&2
+    else
+      echo "${icon} ${id} (${hb})${marker}" >&2
+    fi
+    echo "   head: $(git rev-parse --short "${head_shas[$i]}")  base: $(git rev-parse --short "${base_shas[$i]}")  uuid: ${uuids[$i]:-none}" >&2
+    $needs && echo "   ⚠ needs rebase" >&2
+  done
+
+  if [ "${#ids[@]}" -eq 0 ]; then
+    warn "No stack entries under ${prefix}"
+  fi
+}
+
+cmd_unstack() {
+  require_git_repo
+
+  local local_only=false remote
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --local) local_only=true; shift ;;
+      *) die "unknown flag: $1" ;;
+    esac
+  done
+
+  local prefix
+  local -a ids head_branches base_branches head_shas base_shas uuids
+  local -a delete_refs=()
+  local i
+
+  prefix="$(stack_prefix)"
+  load_entry_arrays ids head_branches base_branches head_shas base_shas uuids
+
+  if [ "${#ids[@]}" -eq 0 ]; then
+    die "no stack entries found under ${prefix}"
+  fi
+
+  for i in "${!base_branches[@]}"; do
+    delete_refs+=("${base_branches[$i]}")
+    delete_refs+=("${head_branches[$i]}")
+    if git show-ref --verify --quiet "refs/heads/${base_branches[$i]}"; then
+      git branch -D "${base_branches[$i]}"
+    fi
+    if git show-ref --verify --quiet "refs/heads/${head_branches[$i]}"; then
+      git branch -D "${head_branches[$i]}"
+    fi
+  done
+
+  if ! $local_only; then
+    remote="$(remote_name)"
+    if git remote get-url "$remote" >/dev/null 2>&1; then
+      info "Deleting remote branches on ${remote}..."
+      git push "$remote" --delete "${delete_refs[@]}" 2>/dev/null || warn "some remote branches could not be deleted"
+    fi
+  fi
+
+  info "Unstacked ${#ids[@]} entr(ies); commits and ${GH_STACK_TRAILER} trailers preserved"
+  warn "PRs were not closed — merge or close them on GitHub if needed"
 }
 
 main() {
@@ -412,6 +1259,26 @@ main() {
     submit)
       shift
       cmd_submit "$@"
+      ;;
+    rebase)
+      shift
+      cmd_rebase "$@"
+      ;;
+    sync)
+      shift
+      cmd_sync "$@"
+      ;;
+    view)
+      shift
+      cmd_view "$@"
+      ;;
+    doctor)
+      shift
+      cmd_doctor "$@"
+      ;;
+    unstack)
+      shift
+      cmd_unstack "$@"
       ;;
     "")
       cmd_create
