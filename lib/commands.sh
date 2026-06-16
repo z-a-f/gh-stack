@@ -6,7 +6,7 @@ cmd_create() {
   require_git_repo
   acquire_stack_lock
 
-  local prefix base_commit num base_branch head_branch uuid existing_id
+  local prefix base_commit base_branch head_branch uuid existing_id
 
   prefix="$(stack_prefix)"
 
@@ -26,11 +26,14 @@ cmd_create() {
   fi
 
   base_commit="$(find_base_commit "$prefix")"
-  num="$(next_local_num "$prefix")"
+
+  # The UUID is the entry's permanent identity for life: it is the Gh-Stack-Id
+  # trailer value and also names both branches. Branches are never renamed, so
+  # the PR number lives only in metadata (PR cache + PR-body section).
   uuid="$(gen_uuid)"
 
-  base_branch="${prefix}/local-${num}/base"
-  head_branch="${prefix}/local-${num}/head"
+  base_branch="${prefix}/${uuid}/base"
+  head_branch="${prefix}/${uuid}/head"
 
   if git show-ref --verify --quiet "refs/heads/${base_branch}"; then
     die "branch already exists: ${base_branch}"
@@ -43,7 +46,7 @@ cmd_create() {
   git branch "$base_branch" "$base_commit"
   git branch "$head_branch" HEAD
 
-  info "Created stack entry local-${num}"
+  info "Created stack entry ${uuid}"
   echo "  id:   ${uuid}" >&2
   echo "  base: ${base_branch} @ $(git rev-parse --short "$base_commit")" >&2
   echo "  head: ${head_branch} @ $(git rev-parse --short HEAD)" >&2
@@ -53,14 +56,13 @@ cmd_submit() {
   require_git_repo
   acquire_stack_lock
 
-  local prefix remote repo
+  local prefix remote
   local -a entry_ids head_branches base_branches head_shas base_shas uuids
   local -a pr_numbers pr_titles pr_bodies
-  local i id head_branch base_branch head_sha base_sha pr_num title body pr_url commit_count
+  local i head_branch base_branch head_sha base_sha pr_num title body pr_url commit_count
 
   prefix="$(stack_prefix)"
   remote="$(remote_name)"
-  repo="$(repo_slug)"
 
   load_entry_arrays entry_ids head_branches base_branches head_shas base_shas uuids
 
@@ -78,13 +80,21 @@ cmd_submit() {
 
   local pr_base
   for i in "${!entry_ids[@]}"; do
-    id="${entry_ids[$i]}"
     head_branch="${head_branches[$i]}"
     base_branch="${base_branches[$i]}"
     head_sha="${head_shas[$i]}"
     base_sha="${base_shas[$i]}"
 
-    if [[ "$id" =~ ^local- ]]; then
+    # Decide create-vs-reuse per entry from the PR cache, keyed by head branch.
+    # Head branches never change name, so a cache hit means this entry already
+    # has an open/closed PR we should reuse; a miss means we open a new one. This
+    # makes a re-run of submit a no-op (every entry resolves to its existing PR).
+    pr_num="$(entry_pr_number "$head_branch")"
+    if [ -n "$pr_num" ]; then
+      body="$(gh pr view "$pr_num" --json body --jq .body)"
+      title="$(gh pr view "$pr_num" --json title --jq .title)"
+      info "PR #${pr_num} for ${head_branch} is up to date"
+    else
       commit_count="$(git rev-list --count "${base_sha}..${head_sha}")"
       title="$(git log -1 --format=%s "$head_sha")"
       if [ "$commit_count" -eq 1 ]; then
@@ -97,50 +107,29 @@ cmd_submit() {
 
       # The bottom entry targets the real trunk branch so it can merge into the
       # default branch; higher entries target the parent's head branch so GitHub
-      # auto-retargets a child to trunk once its parent merges. Both produce a
-      # diff limited to this layer.
+      # auto-retargets a child to trunk once its parent merges. Because head
+      # branch names are stable, that auto-retarget keeps working across merges.
       if [ "$i" -eq 0 ]; then
         pr_base="$(trunk_branch)"
       else
         pr_base="${head_branches[$((i - 1))]}"
       fi
 
-      pr_url="$(gh pr create --base "$pr_base" --head "$head_branch" --title "$title" --body "$body" | tail -1)"
+      # Capture the create result and check its own exit status explicitly:
+      # `set -o pipefail` is active, so piping straight into `tail` would mask a
+      # create failure as a stray PR number (or abort mid-loop). Fail loudly here
+      # instead and let the user re-run submit (which is now idempotent).
+      if ! pr_url="$(gh pr create --base "$pr_base" --head "$head_branch" --title "$title" --body "$body")"; then
+        die "failed to create PR for ${head_branch} (base: ${pr_base}); fix the error and re-run 'gh stack submit'"
+      fi
+      pr_url="$(printf '%s\n' "$pr_url" | tail -1)"
       pr_num="${pr_url##*/}"
       info "Created PR #${pr_num} for ${head_branch} (base: ${pr_base})"
-    else
-      pr_num="$(entry_pr_number "$head_branch")"
-      if [ -z "$pr_num" ]; then
-        die "could not find PR for branch ${head_branch} (run 'gh stack doctor' to reconcile)"
-      fi
-      body="$(gh pr view "$pr_num" --json body --jq .body)"
-      title="$(gh pr view "$pr_num" --json title --jq .title)"
-      info "PR #${pr_num} for ${head_branch} is up to date"
     fi
 
     pr_numbers+=("$pr_num")
     pr_titles+=("$title")
     pr_bodies+=("$body")
-  done
-
-  for i in "${!entry_ids[@]}"; do
-    id="${entry_ids[$i]}"
-    pr_num="${pr_numbers[$i]}"
-    local old_base="${base_branches[$i]}"
-    local old_head="${head_branches[$i]}"
-    local new_base="${prefix}/${pr_num}/base"
-    local new_head="${prefix}/${pr_num}/head"
-
-    if [[ "$id" =~ ^local- ]]; then
-      info "Renaming ${id} -> ${pr_num}"
-      rename_remote_branch "$repo" "$old_base" "$new_base"
-      rename_remote_branch "$repo" "$old_head" "$new_head"
-      rename_local_branch "$old_base" "$new_base"
-      rename_local_branch "$old_head" "$new_head"
-      base_branches[$i]="$new_base"
-      head_branches[$i]="$new_head"
-      entry_ids[$i]="$pr_num"
-    fi
   done
 
   local -a stack_lines=()
@@ -252,15 +241,16 @@ cmd_doctor() {
 
     expected_base="$(expected_base_for_tagged_commit "$commit" "$trunk_ref_name")"
     local hb="${uuid_to_head_branch[$uuid]:-}"
-    local id num base_b
+    local id base_b
 
     if [ -z "$hb" ]; then
       echo "✗ untracked tagged commit ${uuid} @ $(git rev-parse --short "$commit") (no head branch)" >&2
       issues=$((issues + 1))
       if $fix; then
-        num="$(next_local_num "$prefix")"
-        base_b="${prefix}/local-${num}/base"
-        hb="${prefix}/local-${num}/head"
+        # Mint branches from the commit's own trailer UUID — the entry's durable
+        # identity — never a fresh local-N.
+        base_b="${prefix}/${uuid}/base"
+        hb="${prefix}/${uuid}/head"
         if $dry_run; then
           info "[dry-run] would create ${hb} @ $(git rev-parse --short "$commit") and ${base_b} @ $(git rev-parse --short "$expected_base")"
         else
@@ -646,5 +636,7 @@ cmd_unstack() {
   fi
 
   info "Unstacked ${#ids[@]} entr(ies); commits and ${GH_STACK_TRAILER} trailers preserved"
-  warn "PRs were not closed — merge or close them on GitHub if needed"
+  if ! $local_only; then
+    warn "Deleting a head branch closes its open PR on GitHub — any PRs for these branches are now closed; reopen on GitHub if needed"
+  fi
 }

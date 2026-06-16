@@ -24,7 +24,7 @@ The extension is split into a thin entry point plus sourced library modules. `gh
 | `lib/core.sh` | Constants, globals, output helpers (`die`/`info`/`warn`), `usage`, git/repo helpers, `json_escape` |
 | `lib/model.sh` | Stack/trailer helpers, entry discovery, `load_entry_arrays`, PR metadata cache |
 | `lib/rebase.sh` | Rebase engine (`cascade_rebase`) and rebase-state save/restore/finish |
-| `lib/branches.sh` | Branch rename/push operations and PR-body stack-section rendering |
+| `lib/branches.sh` | Branch push operations and PR-body stack-section rendering |
 | `lib/commands.sh` | `cmd_*` implementations for each subcommand |
 | `script/check.sh` | Smoke/syntax check (`bash -n` on all files + `gh-stack --help`) |
 
@@ -55,10 +55,14 @@ gh stack submit
 
 ## Branch naming
 
-| Phase | Pattern |
-|-------|---------|
-| Before submit | `gh/<username>/local-<N>/base` and `gh/<username>/local-<N>/head` |
-| After submit | `gh/<username>/<PR#>/base` and `gh/<username>/<PR#>/head` |
+Each entry's branches are named from its `Gh-Stack-Id` trailer UUID, assigned once at create time and **never renamed**:
+
+| Branch | Pattern |
+|--------|---------|
+| Base | `gh/<username>/<uuid>/base` |
+| Head | `gh/<username>/<uuid>/head` |
+
+The name is stable for the entry's whole life — there is no `local-N`-before-submit / PR-number-after-submit distinction. The PR number is metadata (it lives in the PR and the PR-body stack section), never in a branch name. This is deliberate: GitHub *closes* any open PR whose head branch is renamed, so renaming branches to PR numbers (the previous design) closed the PRs it had just created.
 
 Each stack entry is a commit range from `base` (exclusive) to `head` (inclusive).
 
@@ -69,7 +73,7 @@ PRs are opened so each review shows only that layer's diff **and** the merge pat
 - The **bottom** entry targets the real trunk branch (e.g. `main`), so merging it advances the default branch.
 - Every **higher** entry targets the parent entry's `head` branch directly. When a parent merges, GitHub auto-retargets the child onto trunk.
 
-The `local-N/base` / `<PR#>/base` branches are kept as local bookkeeping refs used by `rebase`/`doctor`; they are no longer the PR base.
+The `<uuid>/base` branches are kept as local bookkeeping refs used by `rebase`/`doctor`; they are no longer the PR base.
 
 ## UUID trailers
 
@@ -85,8 +89,8 @@ The UUID survives rebases (it is replayed with the commit). `gh stack doctor` us
 
 | Command | Description |
 |---------|-------------|
-| `gh stack` | Create a new `local-N/{base,head}` entry at HEAD |
-| `gh stack submit` | Push, open PRs, rename branches to PR numbers, update stack list in bodies |
+| `gh stack` | Create a new `<uuid>/{base,head}` entry at HEAD |
+| `gh stack submit` | Push branches, create/update PRs (idempotent), update stack list in bodies |
 | `gh stack rebase` | Cascade-rebase entries onto updated parents |
 | `gh stack sync` | Fetch, fast-forward trunk, rebase if needed, push, report PR state |
 | `gh stack view [--json]` | Show stack status (JSON for agents) |
@@ -120,9 +124,9 @@ gh stack doctor --fix
 gh stack doctor --fix --dry-run   # preview the repair plan, change nothing
 ```
 
-`--fix` repoints stale branches and recreates missing ones from `Gh-Stack-Id` trailers. If branches were fully deleted, new `local-N` names are assigned (PR numbers are not recovered until the next `submit`). `--fix --dry-run` prints exactly which branches it would create or repoint without touching anything — useful since the repair is driven by the same ordering heuristics it is checking. `doctor` also flags merge commits inside the stack range, which break `--first-parent` base discovery (these are reported, not auto-repaired).
+`--fix` repoints stale branches and recreates missing ones from `Gh-Stack-Id` trailers. If branches were fully deleted, they are recreated under the same `<uuid>` name from the commit's trailer, so the original entry identity is recovered (the PR association reattaches on the next `submit` via the head-branch cache lookup). `--fix --dry-run` prints exactly which branches it would create or repoint without touching anything — useful since the repair is driven by the same ordering heuristics it is checking. `doctor` also flags merge commits inside the stack range, which break `--first-parent` base discovery (these are reported, not auto-repaired).
 
-`doctor --fix` is also the recovery path if `submit` is interrupted part-way (some branches pushed/renamed, some PRs created). Re-running `submit` is safe; `doctor --fix` reconciles any leftover branch drift.
+`doctor --fix` is also the recovery path if `submit` is interrupted part-way (some branches pushed, some PRs created). Re-running `submit` is safe and idempotent — it reuses existing PRs (matched by head branch) and only creates the missing ones; `doctor --fix` reconciles any leftover branch drift.
 
 ## Editing a commit in the middle of the stack
 

@@ -25,7 +25,7 @@ gh stack — create and submit stacked pull requests
 
 Usage:
   gh stack                    Create a stack entry (base/head branch pair) at HEAD
-  gh stack submit             Push branches, create PRs, rename branches to PR numbers
+  gh stack submit             Push branches and create/update PRs (idempotent)
   gh stack rebase [flags]     Rebase the stack onto updated parents
   gh stack sync [flags]       Fetch, rebase, push, and report PR state
   gh stack view [--json]      Show stack status
@@ -136,10 +136,6 @@ gen_uuid() {
   fi
 }
 
-url_encode_branch() {
-  echo "$1" | sed 's|/|%2F|g'
-}
-
 require_clean_worktree() {
   if ! git diff --quiet || ! git diff --cached --quiet; then
     die "working tree has uncommitted changes; commit or stash before running this command"
@@ -166,10 +162,6 @@ acquire_stack_lock() {
   if ! flock -n "$STACK_LOCK_FD"; then
     die "another gh stack process holds the lock (${lock_file}); retry once it finishes"
   fi
-}
-
-repo_slug() {
-  gh repo view --json nameWithOwner --jq .nameWithOwner
 }
 
 json_escape() {

@@ -1,23 +1,6 @@
 #!/usr/bin/env bash
-# Branch rename/push operations and PR-body stack-section rendering.
+# Branch push operations and PR-body stack-section rendering.
 # This file is sourced by the gh-stack entry point; it is never executed directly.
-
-rename_remote_branch() {
-  local repo="$1"
-  local old_name="$2"
-  local new_name="$3"
-  local encoded
-  encoded="$(url_encode_branch "$old_name")"
-  gh api -X POST "repos/${repo}/branches/${encoded}/rename" -f new_name="$new_name" >/dev/null
-}
-
-rename_local_branch() {
-  local old_name="$1"
-  local new_name="$2"
-  if git show-ref --verify --quiet "refs/heads/${old_name}"; then
-    git branch -m "$old_name" "$new_name"
-  fi
-}
 
 push_stack_branches() {
   local remote="$1"
