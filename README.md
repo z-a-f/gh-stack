@@ -140,6 +140,7 @@ Amend (rather than a fresh commit) so the `Gh-Stack-Id` trailer stays on the bra
 
 - `rebase` is a pure local operation. It snapshots PR/merged state once (a single `gh pr list`) and reads only that snapshot; it makes no per-entry API calls and still works offline (offline simply means nothing is treated as merged).
 - `view`, `sync`, and `submit` likewise load PR metadata with one `gh pr list` rather than per-entry `gh pr view` calls.
+- The PR snapshot is scoped (`--author "@me"`) with a high fetch cap, and warns if it hits the cap. A *fully* empty cache (offline) is safe — nothing is treated as merged — but a *truncated* cache is not: a merged PR missing from the page reads as unmerged, so heed the truncation warning to avoid silently mis-reparenting.
 - Mutating commands (`rebase`, `sync`) require a clean working tree.
 
 ## PR bodies

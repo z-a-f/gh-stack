@@ -197,19 +197,35 @@ find_commit_with_stack_id() {
   return 1
 }
 
-# Populate the PR cache with a single `gh pr list` call. Best-effort: failures
-# (e.g. offline) leave the cache empty so callers degrade to a local-only view.
+# Populate the PR cache with a single `gh pr list` call. Best-effort: a hard
+# failure (e.g. offline) leaves the cache empty so callers degrade to a safe
+# local-only view where nothing is treated as merged.
+#
+# Scoping matters for correctness, not just speed: `gh pr list` returns a capped
+# page, and a *partial* page is more dangerous than an empty one. If a merged
+# PR's head branch is simply absent from the page, `entry_is_merged` returns
+# false for an already-merged PR and `rebase` can re-parent a child onto a
+# parent that has already left trunk — a silent miscompute, unlike the clean
+# offline degrade. We therefore scope to the current user (the stack prefix is
+# per-user, so `submit` always authors these PRs), raise the cap, and warn if we
+# still hit it so the truncation can't pass unnoticed.
 load_pr_cache() {
   PR_CACHE_LOADED=true
   local hb num state url
+  local limit=500 count=0
   while IFS=$'\t' read -r hb num state url; do
     [ -z "$hb" ] && continue
     PR_STATE_CACHE["$hb"]="$state"
     PR_NUM_CACHE["$hb"]="$num"
     PR_URL_CACHE["$hb"]="$url"
-  done < <(gh pr list --state all --limit 200 \
+    count=$((count + 1))
+  done < <(gh pr list --state all --author "@me" --limit "$limit" \
     --json number,headRefName,state,url \
     --jq '.[] | [.headRefName, (.number|tostring), .state, .url] | @tsv' 2>/dev/null || true)
+
+  if [ "$count" -ge "$limit" ]; then
+    warn "PR cache hit the ${limit}-PR fetch cap; merged-state may be incomplete and rebase could mis-reparent silently — close/narrow stale PRs or raise the limit"
+  fi
 }
 
 entry_pr_state() {
