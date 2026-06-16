@@ -42,7 +42,16 @@ gh stack submit
 | Before submit | `gh/<username>/local-<N>/base` and `gh/<username>/local-<N>/head` |
 | After submit | `gh/<username>/<PR#>/base` and `gh/<username>/<PR#>/head` |
 
-Each stack entry is a commit range from `base` (exclusive) to `head` (inclusive). PRs are opened with `--base` set to the entry's `/base` branch so reviewers see only that layer's diff.
+Each stack entry is a commit range from `base` (exclusive) to `head` (inclusive).
+
+### PR targeting
+
+PRs are opened so each review shows only that layer's diff **and** the merge path into the default branch stays open:
+
+- The **bottom** entry targets the real trunk branch (e.g. `main`), so merging it advances the default branch.
+- Every **higher** entry targets the parent entry's `head` branch directly. When a parent merges, GitHub auto-retargets the child onto trunk.
+
+The `local-N/base` / `<PR#>/base` branches are kept as local bookkeeping refs used by `rebase`/`doctor`; they are no longer the PR base.
 
 ## UUID trailers
 
@@ -94,15 +103,39 @@ gh stack doctor --fix
 
 `--fix` repoints stale branches and recreates missing ones from `Gh-Stack-Id` trailers. If branches were fully deleted, new `local-N` names are assigned (PR numbers are not recovered until the next `submit`).
 
+`doctor --fix` is also the recovery path if `submit` is interrupted part-way (some branches pushed/renamed, some PRs created). Re-running `submit` is safe; `doctor --fix` reconciles any leftover branch drift.
+
+## Editing a commit in the middle of the stack
+
+Head branches are pinned to the commit they were created from, so amending a middle entry needs the head branch repointed before the rest of the stack can move:
+
+```bash
+git checkout gh/<username>/<id>/head   # check out the entry you want to edit
+# ...make your edits...
+git commit --amend                     # amend keeps the Gh-Stack-Id trailer on the tip
+gh stack rebase --upstack              # propagate the new commit to entries above
+```
+
+Amend (rather than a fresh commit) so the `Gh-Stack-Id` trailer stays on the branch tip; `rebase` then re-parents every higher entry onto the new head, and `doctor` stays green.
+
+## Network and offline behavior
+
+- `rebase` is a pure local operation. It snapshots PR/merged state once (a single `gh pr list`) and reads only that snapshot; it makes no per-entry API calls and still works offline (offline simply means nothing is treated as merged).
+- `view`, `sync`, and `submit` likewise load PR metadata with one `gh pr list` rather than per-entry `gh pr view` calls.
+- Mutating commands (`rebase`, `sync`) require a clean working tree.
+
 ## PR bodies
 
-On submit, each PR body gets a **Stack** section: merged PRs show checkmark, open PRs show open box, current PR marked with arrow.
+On submit, each PR body gets a stack section (delimited by an invisible `<!-- gh-stack -->` marker so it never collides with your own headings): merged PRs show a checkmark, open PRs an open box, and the current PR an arrow.
+
+Single-commit entries use the commit subject as the PR title and its body as the PR body. Multi-commit entries use the head commit's subject as the title and an empty body — edit the PR afterward for a richer summary.
 
 ## Assumptions
 
 - Single linear stack per user prefix (`gh/<username>/…`)
 - `origin/<default-branch>` should be behind local commits for the first entry's base
 - Do not manually move commits between entries; each `base`/`head` pair moves as one block during rebase
+- History is assumed first-parent-linear within the stack range; merge commits inside a stack are not supported
 
 ## Exit codes
 
