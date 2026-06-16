@@ -90,7 +90,7 @@ The UUID survives rebases (it is replayed with the commit). `gh stack doctor` us
 | `gh stack rebase` | Cascade-rebase entries onto updated parents |
 | `gh stack sync` | Fetch, fast-forward trunk, rebase if needed, push, report PR state |
 | `gh stack view [--json]` | Show stack status (JSON for agents) |
-| `gh stack doctor [--fix]` | Verify integrity; `--fix` rebuilds branches from trailers |
+| `gh stack doctor [--fix [--dry-run]]` | Verify integrity; `--fix` rebuilds branches from trailers, `--dry-run` previews the plan |
 | `gh stack unstack [--local]` | Delete stack branches (commits and trailers kept) |
 
 ### Rebase
@@ -117,9 +117,10 @@ gh stack sync --remote origin --prune
 ```bash
 gh stack doctor
 gh stack doctor --fix
+gh stack doctor --fix --dry-run   # preview the repair plan, change nothing
 ```
 
-`--fix` repoints stale branches and recreates missing ones from `Gh-Stack-Id` trailers. If branches were fully deleted, new `local-N` names are assigned (PR numbers are not recovered until the next `submit`).
+`--fix` repoints stale branches and recreates missing ones from `Gh-Stack-Id` trailers. If branches were fully deleted, new `local-N` names are assigned (PR numbers are not recovered until the next `submit`). `--fix --dry-run` prints exactly which branches it would create or repoint without touching anything — useful since the repair is driven by the same ordering heuristics it is checking. `doctor` also flags merge commits inside the stack range, which break `--first-parent` base discovery (these are reported, not auto-repaired).
 
 `doctor --fix` is also the recovery path if `submit` is interrupted part-way (some branches pushed/renamed, some PRs created). Re-running `submit` is safe; `doctor --fix` reconciles any leftover branch drift.
 

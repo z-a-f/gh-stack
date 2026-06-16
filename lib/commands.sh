@@ -169,16 +169,21 @@ cmd_submit() {
 cmd_doctor() {
   require_git_repo
 
-  local fix=false
+  local fix=false dry_run=false
   while [ $# -gt 0 ]; do
     case "$1" in
       --fix) fix=true; shift ;;
+      --dry-run) dry_run=true; shift ;;
       *) die "unknown flag: $1" ;;
     esac
   done
 
-  # Only --fix mutates refs, so only --fix needs the writer lock.
-  if $fix; then
+  if $dry_run && ! $fix; then
+    die "--dry-run only applies together with --fix"
+  fi
+
+  # Only an applied --fix mutates refs; a --fix --dry-run preview is read-only.
+  if $fix && ! $dry_run; then
     acquire_stack_lock
   fi
 
@@ -191,6 +196,17 @@ cmd_doctor() {
 
   prefix="$(stack_prefix)"
   trunk_ref_name="$(trunk_ref)"
+
+  # The "no merge commits inside a stack" assumption is load-bearing: base
+  # discovery walks --first-parent, so a merge commit in the range silently
+  # breaks it. It is not auto-repairable (the user must flatten history), so we
+  # only report it.
+  local merge_commit
+  while IFS= read -r merge_commit; do
+    [ -z "$merge_commit" ] && continue
+    echo "✗ merge commit $(git rev-parse --short "$merge_commit") in stack range (breaks --first-parent base discovery; rebase to flatten it out)" >&2
+    issues=$((issues + 1))
+  done < <(git rev-list --merges "${trunk_ref_name}..HEAD" 2>/dev/null || true)
 
   local head_branch id_part base_branch head_sha base_sha
   while IFS= read -r head_branch; do
@@ -215,8 +231,12 @@ cmd_doctor() {
       issues=$((issues + 1))
       if $fix; then
         expected_base="$(expected_base_for_tagged_commit "$head_sha" "$trunk_ref_name")"
-        git branch "${prefix}/${id_part}/base" "$expected_base"
-        info "Created missing ${prefix}/${id_part}/base"
+        if $dry_run; then
+          info "[dry-run] would create ${prefix}/${id_part}/base @ $(git rev-parse --short "$expected_base")"
+        else
+          git branch "${prefix}/${id_part}/base" "$expected_base"
+          info "Created missing ${prefix}/${id_part}/base"
+        fi
       fi
     fi
   done < <(git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true)
@@ -242,11 +262,15 @@ cmd_doctor() {
         num="$(next_local_num "$prefix")"
         base_b="${prefix}/local-${num}/base"
         hb="${prefix}/local-${num}/head"
-        git branch "$base_b" "$expected_base"
-        git branch "$hb" "$commit"
-        head_branch_sha["$hb"]="$commit"
-        uuid_to_head_branch["$uuid"]="$hb"
-        info "Created ${hb} and ${base_b}"
+        if $dry_run; then
+          info "[dry-run] would create ${hb} @ $(git rev-parse --short "$commit") and ${base_b} @ $(git rev-parse --short "$expected_base")"
+        else
+          git branch "$base_b" "$expected_base"
+          git branch "$hb" "$commit"
+          head_branch_sha["$hb"]="$commit"
+          uuid_to_head_branch["$uuid"]="$hb"
+          info "Created ${hb} and ${base_b}"
+        fi
       fi
       continue
     fi
@@ -257,9 +281,13 @@ cmd_doctor() {
       echo "✗ stale head branch ${hb} (points to ${current_sha:-none}, tag at ${commit})" >&2
       issues=$((issues + 1))
       if $fix; then
-        git branch -f "$hb" "$commit"
-        head_branch_sha["$hb"]="$commit"
-        info "Repointed ${hb}"
+        if $dry_run; then
+          info "[dry-run] would repoint ${hb} -> $(git rev-parse --short "$commit")"
+        else
+          git branch -f "$hb" "$commit"
+          head_branch_sha["$hb"]="$commit"
+          info "Repointed ${hb}"
+        fi
       fi
     fi
 
@@ -271,8 +299,12 @@ cmd_doctor() {
         echo "✗ misaligned base ${base_b} (expected $(git rev-parse --short "$expected_base"))" >&2
         issues=$((issues + 1))
         if $fix; then
-          git branch -f "$base_b" "$expected_base"
-          info "Repointed ${base_b}"
+          if $dry_run; then
+            info "[dry-run] would repoint ${base_b} -> $(git rev-parse --short "$expected_base")"
+          else
+            git branch -f "$base_b" "$expected_base"
+            info "Repointed ${base_b}"
+          fi
         fi
       fi
     fi
@@ -305,10 +337,12 @@ cmd_doctor() {
     return 0
   fi
 
-  if $fix; then
+  if $fix && $dry_run; then
+    warn "${issues} issue(s) found; previewed repair plan (no changes made) — re-run with --fix to apply"
+  elif $fix; then
     warn "${issues} issue(s) found; applied fixes where possible — re-run doctor"
   else
-    warn "${issues} issue(s) found — run 'gh stack doctor --fix' to repair"
+    warn "${issues} issue(s) found — run 'gh stack doctor --fix' to repair (add --dry-run to preview)"
   fi
   exit 1
 }

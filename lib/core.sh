@@ -29,7 +29,7 @@ Usage:
   gh stack rebase [flags]     Rebase the stack onto updated parents
   gh stack sync [flags]       Fetch, rebase, push, and report PR state
   gh stack view [--json]      Show stack status
-  gh stack doctor [--fix]       Verify stack integrity (optionally repair)
+  gh stack doctor [--fix [--dry-run]]  Verify stack integrity (optionally repair)
   gh stack unstack [--local]  Remove stack branches (commits and trailers kept)
   gh stack -h, --help         Show this help
 
@@ -43,6 +43,10 @@ Rebase flags:
 Sync flags:
   --remote <name> Remote to fetch/push
   --prune         Delete local branches for merged PRs
+
+Doctor flags:
+  --fix           Repair drifted/missing branches from trailers
+  --dry-run       With --fix, print the repair plan without changing anything
 
 Each stack entry head commit carries a Gh-Stack-Id trailer (UUID) for recovery.
 EOF
