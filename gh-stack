@@ -1,0 +1,425 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+STACK_MARKER="## Stack"
+
+GH_USER_CACHE=""
+
+usage() {
+  cat <<'EOF'
+gh stack — create and submit stacked pull requests
+
+Usage:
+  gh stack              Create a stack entry (base/head branch pair) at HEAD
+  gh stack submit       Push branches, create PRs, rename branches to PR numbers
+  gh stack -h, --help   Show this help
+
+Workflow:
+  1. Make commits on top of the default branch
+  2. Run `gh stack` to snapshot the current commit range
+  3. Make more commits and run `gh stack` again for the next layer
+  4. Run `gh stack submit` to push, open PRs, and rename branches
+
+Branch naming:
+  Before submit:  gh/<username>/local-<N>/base and .../head
+  After submit:   gh/<username>/<PR#>/base and .../head
+EOF
+}
+
+die() {
+  echo "✗ $*" >&2
+  exit 1
+}
+
+info() {
+  echo "✓ $*" >&2
+}
+
+require_git_repo() {
+  git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
+  git rev-parse HEAD >/dev/null 2>&1 || die "repository has no commits yet"
+}
+
+gh_user() {
+  if [ -z "$GH_USER_CACHE" ]; then
+    GH_USER_CACHE="$(gh api user --jq .login)"
+  fi
+  echo "$GH_USER_CACHE"
+}
+
+trunk_branch() {
+  local trunk
+  trunk="$(gh repo view --json defaultBranchRef --jq .defaultBranchRef.name 2>/dev/null || true)"
+  if [ -z "$trunk" ] || [ "$trunk" = "null" ]; then
+    trunk="main"
+  fi
+  echo "$trunk"
+}
+
+trunk_ref() {
+  local trunk
+  trunk="$(trunk_branch)"
+  if git rev-parse --verify "origin/${trunk}" >/dev/null 2>&1; then
+    echo "origin/${trunk}"
+  elif git rev-parse --verify "${trunk}" >/dev/null 2>&1; then
+    echo "${trunk}"
+  else
+    echo "origin/${trunk}"
+  fi
+}
+
+remote_name() {
+  local remote
+  remote="$(git config --get remote.pushDefault 2>/dev/null || true)"
+  if [ -n "$remote" ]; then
+    echo "$remote"
+    return
+  fi
+  echo "origin"
+}
+
+stack_prefix() {
+  echo "gh/$(gh_user)"
+}
+
+url_encode_branch() {
+  # GitHub REST API expects slashes encoded in branch path segments.
+  echo "$1" | sed 's|/|%2F|g'
+}
+
+extract_entry_id() {
+  local prefix="$1"
+  local branch="$2"
+  local id_part="${branch#${prefix}/}"
+  echo "${id_part%/head}"
+}
+
+next_local_num() {
+  local prefix="$1"
+  local max=0
+  local ref id_part num
+
+  while IFS= read -r ref; do
+    [ -z "$ref" ] && continue
+    id_part="${ref#${prefix}/}"
+    id_part="${id_part%/head}"
+    id_part="${id_part%/base}"
+
+    if [[ "$id_part" =~ ^local-([0-9]+)$ ]]; then
+      num="${BASH_REMATCH[1]}"
+    elif [[ "$id_part" =~ ^[0-9]+$ ]]; then
+      num="$id_part"
+    else
+      continue
+    fi
+
+    if [ "$num" -gt "$max" ]; then
+      max="$num"
+    fi
+  done < <(
+    {
+      git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true
+      git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/base" 2>/dev/null || true
+      git for-each-ref --format='%(refname:short)' "refs/remotes/*/${prefix}/*/head" 2>/dev/null || true
+      git for-each-ref --format='%(refname:short)' "refs/remotes/*/${prefix}/*/base" 2>/dev/null || true
+    } | sed -E 's|/base$|/head|' | sort -u
+  )
+
+  echo $((max + 1))
+}
+
+find_base_commit() {
+  local prefix="$1"
+  local trunk_ref_name="$2"
+  declare -A head_commits=()
+
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    local sha="${line%% *}"
+    head_commits["$sha"]=1
+  done < <(git for-each-ref --format='%(objectname) %(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true)
+
+  local commit
+  local first=true
+  while IFS= read -r commit; do
+    if $first; then
+      first=false
+      continue
+    fi
+    if [ -n "${head_commits[$commit]:-}" ]; then
+      echo "$commit"
+      return 0
+    fi
+  done < <(git rev-list HEAD)
+
+  fallback_base_commit "$trunk_ref_name"
+}
+
+fallback_base_commit() {
+  local trunk_ref_name="$1"
+  local trunk_branch_name head_sha mb trunk_sha
+
+  trunk_branch_name="$(trunk_branch)"
+  head_sha="$(git rev-parse HEAD)"
+
+  if git rev-parse --verify "origin/${trunk_branch_name}" >/dev/null 2>&1; then
+    mb="$(git merge-base HEAD "origin/${trunk_branch_name}")"
+    if [ "$mb" != "$head_sha" ]; then
+      echo "$mb"
+      return 0
+    fi
+  fi
+
+  if git rev-parse --verify "$trunk_ref_name" >/dev/null 2>&1; then
+    trunk_sha="$(git rev-parse "$trunk_ref_name")"
+    mb="$(git merge-base HEAD "$trunk_sha")"
+    if [ "$mb" != "$head_sha" ]; then
+      echo "$mb"
+      return 0
+    fi
+  fi
+
+  die "cannot determine stack base; fetch origin/${trunk_branch_name} or work on a branch ahead of ${trunk_branch_name}"
+}
+
+repo_slug() {
+  gh repo view --json nameWithOwner --jq .nameWithOwner
+}
+
+rename_remote_branch() {
+  local repo="$1"
+  local old_name="$2"
+  local new_name="$3"
+  local encoded
+  encoded="$(url_encode_branch "$old_name")"
+  gh api -X POST "repos/${repo}/branches/${encoded}/rename" -f new_name="$new_name" >/dev/null
+}
+
+rename_local_branch() {
+  local old_name="$1"
+  local new_name="$2"
+  if git show-ref --verify --quiet "refs/heads/${old_name}"; then
+    git branch -m "$old_name" "$new_name"
+  fi
+}
+
+build_stack_section() {
+  local current_pr="$1"
+  shift
+  local line icon merged title num arg
+  local section="${STACK_MARKER}"$'\n'
+
+  for arg in "$@"; do
+    IFS=$'\t' read -r num title merged <<< "$arg"
+    [ -z "$num" ] && continue
+    if [ "$merged" = "true" ]; then
+      icon="✅"
+    else
+      icon="🔲"
+    fi
+    line="- ${icon} #${num} ${title}"
+    if [ "$num" = "$current_pr" ]; then
+      line="${line} ←"
+    fi
+    section+="${line}"$'\n'
+  done
+
+  printf '%s' "$section"
+}
+
+append_stack_to_body() {
+  local original_body="$1"
+  local stack_section="$2"
+  local body="$original_body"
+
+  if [[ "$body" == *"${STACK_MARKER}"* ]]; then
+    body="${body%%${STACK_MARKER}*}"
+  fi
+
+  body="${body%"${body##*[![:space:]]}"}"
+
+  if [ -n "$body" ]; then
+    printf '%s\n\n%s' "$body" "$stack_section"
+  else
+    printf '%s' "$stack_section"
+  fi
+}
+
+cmd_create() {
+  require_git_repo
+
+  local prefix trunk_ref_name base_commit num base_branch head_branch
+
+  prefix="$(stack_prefix)"
+  trunk_ref_name="$(trunk_ref)"
+  base_commit="$(find_base_commit "$prefix" "$trunk_ref_name")"
+  num="$(next_local_num "$prefix")"
+
+  base_branch="${prefix}/local-${num}/base"
+  head_branch="${prefix}/local-${num}/head"
+
+  if git show-ref --verify --quiet "refs/heads/${base_branch}"; then
+    die "branch already exists: ${base_branch}"
+  fi
+  if git show-ref --verify --quiet "refs/heads/${head_branch}"; then
+    die "branch already exists: ${head_branch}"
+  fi
+
+  git branch "$base_branch" "$base_commit"
+  git branch "$head_branch" HEAD
+
+  info "Created stack entry local-${num}"
+  echo "  base: ${base_branch} @ $(git rev-parse --short "$base_commit")" >&2
+  echo "  head: ${head_branch} @ $(git rev-parse --short HEAD)" >&2
+}
+
+cmd_submit() {
+  require_git_repo
+
+  local prefix trunk_ref_name remote repo
+  local -a entry_ids=()
+  local -a head_branches=()
+  local -a base_branches=()
+  local -a head_shas=()
+  local -a base_shas=()
+  local -a pr_numbers=()
+  local -a pr_titles=()
+  local -a pr_bodies=()
+
+  prefix="$(stack_prefix)"
+  trunk_ref_name="$(trunk_ref)"
+  remote="$(remote_name)"
+  repo="$(repo_slug)"
+
+  local line id_part head_branch base_branch head_sha base_sha sort_key
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    IFS='|' read -r id_part head_branch base_branch head_sha base_sha sort_key <<< "$line"
+    entry_ids+=("$id_part")
+    head_branches+=("$head_branch")
+    base_branches+=("$base_branch")
+    head_shas+=("$head_sha")
+    base_shas+=("$base_sha")
+  done < <(
+    while IFS= read -r head_branch; do
+      [ -z "$head_branch" ] && continue
+      id_part="$(extract_entry_id "$prefix" "$head_branch")"
+      base_branch="${prefix}/${id_part}/base"
+      if ! git rev-parse --verify "$base_branch" >/dev/null 2>&1; then
+        die "missing base branch for ${head_branch}"
+      fi
+      head_sha="$(git rev-parse "$head_branch")"
+      base_sha="$(git rev-parse "$base_branch")"
+      sort_key="$(git rev-list --count "${trunk_ref_name}..${head_sha}" 2>/dev/null || echo 0)"
+      printf '%s|%s|%s|%s|%s|%s\n' "$id_part" "$head_branch" "$base_branch" "$head_sha" "$base_sha" "$sort_key"
+    done < <(git for-each-ref --format='%(refname:short)' "refs/heads/${prefix}/*/head" 2>/dev/null || true) \
+      | sort -t'|' -k6 -n
+  )
+
+  if [ "${#entry_ids[@]}" -eq 0 ]; then
+    die "no stack entries found under ${prefix}"
+  fi
+
+  local -a push_refs=()
+  local i
+  for i in "${!base_branches[@]}"; do
+    push_refs+=("${base_branches[$i]}")
+    push_refs+=("${head_branches[$i]}")
+  done
+
+  info "Pushing ${#push_refs[@]} branches to ${remote}..."
+  git push --atomic --force-with-lease "$remote" "${push_refs[@]}"
+
+  for i in "${!entry_ids[@]}"; do
+    local id="${entry_ids[$i]}"
+    local head_branch="${head_branches[$i]}"
+    local base_branch="${base_branches[$i]}"
+    local head_sha="${head_shas[$i]}"
+    local base_sha="${base_shas[$i]}"
+    local pr_num title body pr_url commit_count
+
+    if [[ "$id" =~ ^local- ]]; then
+      commit_count="$(git rev-list --count "${base_sha}..${head_sha}")"
+      title="$(git log -1 --format=%s "$head_sha")"
+      if [ "$commit_count" -eq 1 ]; then
+        body="$(git log -1 --format=%b "$head_sha")"
+      else
+        body=""
+      fi
+
+      pr_url="$(gh pr create --base "$base_branch" --head "$head_branch" --title "$title" --body "$body")"
+      pr_num="${pr_url##*/}"
+      info "Created PR #${pr_num} for ${head_branch}"
+    else
+      pr_num="$(gh pr view "$head_branch" --json number --jq .number 2>/dev/null || true)"
+      if [ -z "$pr_num" ]; then
+        die "could not find PR for branch ${head_branch}"
+      fi
+      body="$(gh pr view "$pr_num" --json body --jq .body)"
+      title="$(gh pr view "$pr_num" --json title --jq .title)"
+      info "PR #${pr_num} for ${head_branch} is up to date"
+    fi
+
+    pr_numbers+=("$pr_num")
+    pr_titles+=("$title")
+    pr_bodies+=("$body")
+  done
+
+  for i in "${!entry_ids[@]}"; do
+    local id="${entry_ids[$i]}"
+    local pr_num="${pr_numbers[$i]}"
+    local old_base="${base_branches[$i]}"
+    local old_head="${head_branches[$i]}"
+    local new_base="${prefix}/${pr_num}/base"
+    local new_head="${prefix}/${pr_num}/head"
+
+    if [[ "$id" =~ ^local- ]]; then
+      info "Renaming ${id} -> ${pr_num}"
+      rename_remote_branch "$repo" "$old_base" "$new_base"
+      rename_remote_branch "$repo" "$old_head" "$new_head"
+      rename_local_branch "$old_base" "$new_base"
+      rename_local_branch "$old_head" "$new_head"
+      base_branches[$i]="$new_base"
+      head_branches[$i]="$new_head"
+      entry_ids[$i]="$pr_num"
+    fi
+  done
+
+  local -a stack_lines=()
+  for i in "${!pr_numbers[@]}"; do
+    local pr_num="${pr_numbers[$i]}"
+    local merged
+    merged="$(gh pr view "$pr_num" --json state --jq 'if .state == "MERGED" then "true" else "false" end')"
+    stack_lines+=("${pr_num}"$'\t'"${pr_titles[$i]}"$'\t'"${merged}")
+  done
+
+  for i in "${!pr_numbers[@]}"; do
+    local pr_num="${pr_numbers[$i]}"
+    local stack_section new_body
+    stack_section="$(build_stack_section "$pr_num" "${stack_lines[@]}")"
+    new_body="$(append_stack_to_body "${pr_bodies[$i]}" "$stack_section")"
+    gh pr edit "$pr_num" --body "$new_body" >/dev/null
+  done
+
+  info "Submitted ${#pr_numbers[@]} pull request(s)"
+}
+
+main() {
+  case "${1:-}" in
+    -h|--help|help)
+      usage
+      ;;
+    submit)
+      shift
+      cmd_submit "$@"
+      ;;
+    "")
+      cmd_create
+      ;;
+    *)
+      die "unknown command: $1 (try --help)"
+      ;;
+  esac
+}
+
+main "$@"
