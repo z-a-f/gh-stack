@@ -309,3 +309,5 @@ There is an unresolved tension between "**Trailers are the durable identity / br
 ### Assumptions / limits
 
 A single linear stack per user prefix; first-parent-linear history within the stack range (no merge commits inside a stack); `origin/<trunk>` should be behind the first entry's base; and you shouldn't manually move commits between entries since each base/head pair moves as one block during rebase.
+
+**Single writer per repo.** The discover-from-refs model assumes one mutating process at a time; two concurrent writers (e.g. an orchestrator and its subagents) could interleave amends and branch force-moves and corrupt the structure undetectably. Mutating commands (`create`, `submit`, `rebase`, `sync`, `unstack`, and `doctor --fix`) therefore take an exclusive non-blocking `flock` on `<git-dir>/gh-stack.lock`; a second concurrent invocation fails fast rather than racing. Read-only `view` and a plain `doctor` take no lock. If `flock` is unavailable the lock is skipped with a warning, and the single-writer assumption falls back to the caller.
