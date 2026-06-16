@@ -9,6 +9,7 @@ REBASE_STATE_FILE=".git/gh-stack-rebase"
 
 GH_USER_CACHE="${GH_USER_CACHE:-}"
 FINISH_REBASE_RESULT=""
+STACK_LOCK_FD=""
 
 # PR metadata cache, populated once per invocation by load_pr_cache and keyed by
 # head branch name. The rebase core never calls gh directly; it reads this cache
@@ -138,6 +139,28 @@ url_encode_branch() {
 require_clean_worktree() {
   if ! git diff --quiet || ! git diff --cached --quiet; then
     die "working tree has uncommitted changes; commit or stash before running this command"
+  fi
+}
+
+# Take an exclusive, non-blocking lock so only one mutating gh-stack process
+# touches the repo at a time. The whole model assumes a single writer that
+# discovers state from refs on each run; two concurrent writers (e.g. an
+# orchestrator and its subagents) can interleave amends and branch force-moves
+# and corrupt the stack with no detection. The lock is held for the lifetime of
+# the process (released when the fd closes on exit).
+acquire_stack_lock() {
+  if ! command -v flock >/dev/null 2>&1; then
+    warn "flock not available; skipping concurrency lock (avoid running gh stack concurrently in this repo)"
+    return 0
+  fi
+
+  local git_dir lock_file
+  git_dir="$(git rev-parse --git-dir 2>/dev/null || echo .git)"
+  lock_file="${git_dir}/gh-stack.lock"
+
+  exec {STACK_LOCK_FD}>"$lock_file" || die "cannot open lock file ${lock_file}"
+  if ! flock -n "$STACK_LOCK_FD"; then
+    die "another gh stack process holds the lock (${lock_file}); retry once it finishes"
   fi
 }
 

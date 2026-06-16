@@ -4,6 +4,7 @@
 
 cmd_create() {
   require_git_repo
+  acquire_stack_lock
 
   local prefix trunk_ref_name base_commit num base_branch head_branch uuid existing_id
 
@@ -41,6 +42,7 @@ cmd_create() {
 
 cmd_submit() {
   require_git_repo
+  acquire_stack_lock
 
   local prefix remote repo
   local -a entry_ids head_branches base_branches head_shas base_shas uuids
@@ -164,6 +166,11 @@ cmd_doctor() {
       *) die "unknown flag: $1" ;;
     esac
   done
+
+  # Only --fix mutates refs, so only --fix needs the writer lock.
+  if $fix; then
+    acquire_stack_lock
+  fi
 
   local prefix trunk_ref_name issues=0
   local uuid commit sort_key line expected_base
@@ -298,6 +305,7 @@ cmd_doctor() {
 
 cmd_rebase() {
   require_git_repo
+  acquire_stack_lock
 
   local mode="all" action="run" remote=""
   while [ $# -gt 0 ]; do
@@ -383,6 +391,7 @@ cmd_rebase() {
 
 cmd_sync() {
   require_git_repo
+  acquire_stack_lock
 
   local remote prune=false
   while [ $# -gt 0 ]; do
@@ -552,6 +561,7 @@ cmd_view() {
 
 cmd_unstack() {
   require_git_repo
+  acquire_stack_lock
 
   local local_only=false remote
   while [ $# -gt 0 ]; do

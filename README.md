@@ -154,6 +154,7 @@ Single-commit entries use the commit subject as the PR title and its body as the
 - `origin/<default-branch>` should be behind local commits for the first entry's base
 - Do not manually move commits between entries; each `base`/`head` pair moves as one block during rebase
 - History is assumed first-parent-linear within the stack range; merge commits inside a stack are not supported
+- Single writer per repo: mutating commands (`create`, `submit`, `rebase`, `sync`, `unstack`, `doctor --fix`) take an exclusive `flock` on `<git-dir>/gh-stack.lock`, so a second concurrent invocation fails fast instead of racing
 
 ## Exit codes
 
