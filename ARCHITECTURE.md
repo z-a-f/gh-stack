@@ -293,6 +293,19 @@ stateDiagram-v2
 - **Worktree safety.** Mutating commands require a clean tree; the engine detaches HEAD before force-moving checked-out branches, and uses `--force-with-lease`/`--atomic` for pushes.
 - **Recoverability.** Interrupted `submit` and conflicted `rebase` both have explicit reconciliation paths (`doctor --fix`, `rebase --continue/--abort` with a state file).
 
+### Design fork: the `local-N → PR#` rename
+
+There is an unresolved tension between "**Trailers are the durable identity / branch pointers are disposable caches**" and the fact that the branch *name* still encodes the PR number. If the name is a disposable cache, it does not need to match the PR at all. The entire rename apparatus exists only to make that cache's name match the PR:
+
+- the GitHub branch-rename API call (`rename_remote_branch`),
+- the local `git branch -m` (`rename_local_branch`),
+- the dual `local-N` / bare-`PR#` parsing threaded through `next_local_num` and `extract_entry_id`,
+- and a whole class of submit failure — the remote rename is the most API-fragile step in `submit`, reconciled only by `doctor --fix`.
+
+**The alternative** is to name head branches `gh/<user>/<uuid-prefix>/head` permanently, never rename, and keep the PR-number association where it already lives (the PR cache and the rendered PR body). The cost is purely cosmetic: remote branch names read as opaque UUIDs instead of `.../1234/head`, which is uglier for humans browsing branches on GitHub.
+
+**Current choice:** we keep the rename, accepting the extra API surface and failure mode, in exchange for human-readable `.../<PR#>/head` branch names on the remote. This is a deliberate fork, not an invariant — if the rename's fragility outweighs the readability, switching to permanent UUID names is a localized change (`submit` stops renaming; `next_local_num`/`extract_entry_id` stop parsing `PR#`).
+
 ### Assumptions / limits
 
 A single linear stack per user prefix; first-parent-linear history within the stack range (no merge commits inside a stack); `origin/<trunk>` should be behind the first entry's base; and you shouldn't manually move commits between entries since each base/head pair moves as one block during rebase.
