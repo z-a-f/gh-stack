@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-STACK_MARKER="## Stack"
+STACK_MARKER="<!-- gh-stack -->"
+STACK_HEADING="## Stacked PRs"
 GH_STACK_TRAILER="Gh-Stack-Id"
 REBASE_STATE_FILE=".git/gh-stack-rebase"
 
 GH_USER_CACHE="${GH_USER_CACHE:-}"
 FINISH_REBASE_RESULT=""
+
+# PR metadata cache, populated once per invocation by load_pr_cache and keyed by
+# head branch name. The rebase core never calls gh directly; it reads this cache
+# (empty when not loaded or offline, in which case nothing is treated as merged).
+declare -A PR_STATE_CACHE=()
+declare -A PR_NUM_CACHE=()
+declare -A PR_URL_CACHE=()
+PR_CACHE_LOADED=false
 
 usage() {
   cat <<'EOF'
@@ -209,7 +218,7 @@ find_base_commit() {
       echo "$commit"
       return 0
     fi
-  done < <(git rev-list HEAD)
+  done < <(git rev-list --first-parent HEAD)
 
   fallback_base_commit "$trunk_ref_name"
 }
@@ -320,9 +329,37 @@ find_commit_with_stack_id() {
   return 1
 }
 
+require_clean_worktree() {
+  if ! git diff --quiet || ! git diff --cached --quiet; then
+    die "working tree has uncommitted changes; commit or stash before running this command"
+  fi
+}
+
+# Populate the PR cache with a single `gh pr list` call. Best-effort: failures
+# (e.g. offline) leave the cache empty so callers degrade to a local-only view.
+load_pr_cache() {
+  PR_CACHE_LOADED=true
+  local hb num state url
+  while IFS=$'\t' read -r hb num state url; do
+    [ -z "$hb" ] && continue
+    PR_STATE_CACHE["$hb"]="$state"
+    PR_NUM_CACHE["$hb"]="$num"
+    PR_URL_CACHE["$hb"]="$url"
+  done < <(gh pr list --state all --limit 200 \
+    --json number,headRefName,state,url \
+    --jq '.[] | [.headRefName, (.number|tostring), .state, .url] | @tsv' 2>/dev/null || true)
+}
+
 entry_pr_state() {
-  local head_branch="$1"
-  gh pr view "$head_branch" --json state --jq .state 2>/dev/null || echo ""
+  echo "${PR_STATE_CACHE[$1]:-}"
+}
+
+entry_pr_number() {
+  echo "${PR_NUM_CACHE[$1]:-}"
+}
+
+entry_pr_url() {
+  echo "${PR_URL_CACHE[$1]:-}"
 }
 
 entry_is_merged() {
@@ -385,7 +422,7 @@ save_rebase_state() {
     echo "current_idx=${current_idx}"
     echo "orig_branch=${orig_branch}"
     for i in "${!_ids[@]}"; do
-      printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+      printf '%s|%s|%s|%s|%s|%s|%s|%s\n' \
         "${_ids[$i]}" "${_head_branches[$i]}" "${_base_branches[$i]}" \
         "${_head_shas[$i]}" "${_base_shas[$i]}" "${_uuids[$i]}" \
         "${_head_shas[$i]}" "${_base_shas[$i]}"
@@ -455,7 +492,7 @@ cascade_rebase() {
   local end_idx="${2:--1}"
   local orig_branch
   local -a ent_ids ent_head_branches ent_base_branches ent_head_shas ent_base_shas ent_uuids
-  local i expected_base old_base head_branch base_branch uuid new_head parent_head
+  local i expected_base old_base head_branch base_branch uuid new_head
 
   load_entry_arrays ent_ids ent_head_branches ent_base_branches ent_head_shas ent_base_shas ent_uuids
 
@@ -468,15 +505,9 @@ cascade_rebase() {
   fi
 
   orig_branch="$(current_branch)"
-  parent_head=""
 
   for ((i=0; i<${#ent_ids[@]}; i++)); do
     if [ "$i" -lt "$start_idx" ]; then
-      if entry_is_merged "${ent_head_branches[$i]}"; then
-        parent_head="$(trunk_sha)"
-      else
-        parent_head="${ent_head_shas[$i]}"
-      fi
       continue
     fi
     if [ "$i" -gt "$end_idx" ]; then
@@ -490,29 +521,26 @@ cascade_rebase() {
 
     if entry_is_merged "$head_branch"; then
       info "Skipping merged entry ${ent_ids[$i]}"
-      parent_head="$(trunk_sha)"
       continue
     fi
 
+    # expected_base_for_index walks down past merged ancestors to the nearest
+    # unmerged parent (or trunk) using the live, in-loop head SHAs, so out-of-order
+    # merges re-parent onto the correct ancestor rather than always onto trunk.
     expected_base="$(expected_base_for_index "$i" ent_head_branches ent_head_shas)"
-    if [ "$i" -gt 0 ] && [ -n "$parent_head" ]; then
-      expected_base="$parent_head"
-    fi
 
     if [ "$old_base" = "$expected_base" ]; then
       if [ -n "$uuid" ]; then
         new_head="$(find_commit_with_stack_id "$uuid" "${ent_head_shas[$i]}" "$old_base" || true)"
         if [ -n "$new_head" ] && [ "$new_head" = "${ent_head_shas[$i]}" ]; then
-          parent_head="${ent_head_shas[$i]}"
           continue
         fi
       else
-        parent_head="${ent_head_shas[$i]}"
         continue
       fi
     fi
 
-    git checkout "$head_branch" 2>/dev/null || git checkout -B "$head_branch" "${ent_head_shas[$i]}"
+    git checkout "$head_branch" || die "cannot checkout ${head_branch} (resolve the working tree and retry)"
     if ! GIT_EDITOR=true git rebase --onto "$expected_base" "$old_base"; then
       save_rebase_state "$start_idx" "$i" ent_ids ent_head_branches ent_base_branches ent_head_shas ent_base_shas ent_uuids "$orig_branch"
       echo "✗ Rebase conflict in ${head_branch}" >&2
@@ -524,7 +552,6 @@ cascade_rebase() {
     new_head="$FINISH_REBASE_RESULT"
     ent_head_shas[$i]="$new_head"
     ent_base_shas[$i]="$expected_base"
-    parent_head="$new_head"
     info "Rebased ${ent_ids[$i]} onto $(git rev-parse --short "$expected_base")"
   done
 
@@ -612,7 +639,7 @@ build_stack_section() {
   local current_pr="$1"
   shift
   local line icon merged title num arg
-  local section="${STACK_MARKER}"$'\n'
+  local section="${STACK_MARKER}"$'\n'"${STACK_HEADING}"$'\n'
 
   for arg in "$@"; do
     IFS=$'\t' read -r num title merged <<< "$arg"
@@ -765,8 +792,15 @@ cmd_submit() {
     die "no stack entries found under ${prefix}"
   fi
 
+  # Fetch first so --force-with-lease in push_stack_branches is evaluated against
+  # fresh remote-tracking refs rather than a stale lease.
+  info "Fetching from ${remote}..."
+  git fetch "$remote"
+  load_pr_cache
+
   push_stack_branches "$remote"
 
+  local pr_base
   for i in "${!entry_ids[@]}"; do
     id="${entry_ids[$i]}"
     head_branch="${head_branches[$i]}"
@@ -780,16 +814,28 @@ cmd_submit() {
       if [ "$commit_count" -eq 1 ]; then
         body="$(git log -1 --format=%b "$head_sha")"
       else
+        # Multi-commit entries default to the head commit's subject as the title
+        # and an empty body; edit the PR afterward if you want a richer summary.
         body=""
       fi
 
-      pr_url="$(gh pr create --base "$base_branch" --head "$head_branch" --title "$title" --body "$body")"
+      # The bottom entry targets the real trunk branch so it can merge into the
+      # default branch; higher entries target the parent's head branch so GitHub
+      # auto-retargets a child to trunk once its parent merges. Both produce a
+      # diff limited to this layer.
+      if [ "$i" -eq 0 ]; then
+        pr_base="$(trunk_branch)"
+      else
+        pr_base="${head_branches[$((i - 1))]}"
+      fi
+
+      pr_url="$(gh pr create --base "$pr_base" --head "$head_branch" --title "$title" --body "$body" | tail -1)"
       pr_num="${pr_url##*/}"
-      info "Created PR #${pr_num} for ${head_branch}"
+      info "Created PR #${pr_num} for ${head_branch} (base: ${pr_base})"
     else
-      pr_num="$(gh pr view "$head_branch" --json number --jq .number 2>/dev/null || true)"
+      pr_num="$(entry_pr_number "$head_branch")"
       if [ -z "$pr_num" ]; then
-        die "could not find PR for branch ${head_branch}"
+        die "could not find PR for branch ${head_branch} (run 'gh stack doctor' to reconcile)"
       fi
       body="$(gh pr view "$pr_num" --json body --jq .body)"
       title="$(gh pr view "$pr_num" --json title --jq .title)"
@@ -824,8 +870,10 @@ cmd_submit() {
   local -a stack_lines=()
   for i in "${!pr_numbers[@]}"; do
     pr_num="${pr_numbers[$i]}"
-    local merged
-    merged="$(gh pr view "$pr_num" --json state --jq 'if .state == "MERGED" then "true" else "false" end')"
+    local merged="false"
+    if [ "$(entry_pr_state "${head_branches[$i]}")" = "MERGED" ]; then
+      merged="true"
+    fi
     stack_lines+=("${pr_num}"$'\t'"${pr_titles[$i]}"$'\t'"${merged}")
   done
 
@@ -838,6 +886,7 @@ cmd_submit() {
   done
 
   info "Submitted ${#pr_numbers[@]} pull request(s)"
+  info "If submit was interrupted mid-way, re-run it; 'gh stack doctor --fix' reconciles branches"
 }
 
 cmd_doctor() {
@@ -1001,6 +1050,10 @@ cmd_rebase() {
     git fetch "$remote"
   fi
 
+  # Snapshot merged-state once; the rebase core reads only this cache so the
+  # operation stays local and deterministic (and works offline).
+  load_pr_cache
+
   if [ "$action" = "abort" ]; then
     if [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; then
       git rebase --abort || true
@@ -1053,6 +1106,8 @@ cmd_rebase() {
     return 0
   fi
 
+  require_clean_worktree
+
   local range start end
   range="$(rebase_range_for_flags "$mode")"
   start="${range%% *}"
@@ -1077,12 +1132,15 @@ cmd_sync() {
     remote="$(remote_name)"
   fi
 
+  require_clean_worktree
+
   local trunk trunk_ref_name trunk_remote_sha local_trunk_sha
   trunk="$(trunk_branch)"
   trunk_ref_name="$(trunk_ref)"
 
   info "Fetching from ${remote}..."
   git fetch "$remote"
+  load_pr_cache
 
   if git rev-parse --verify "${remote}/${trunk}" >/dev/null 2>&1; then
     trunk_remote_sha="$(git rev-parse "${remote}/${trunk}")"
@@ -1119,7 +1177,8 @@ cmd_sync() {
   for i in "${!ids[@]}"; do
     local state pr_num
     state="$(entry_pr_state "${head_branches[$i]}")"
-    pr_num="$(gh pr view "${head_branches[$i]}" --json number --jq .number 2>/dev/null || echo "?")"
+    pr_num="$(entry_pr_number "${head_branches[$i]}")"
+    [ -z "$pr_num" ] && pr_num="?"
     if [ "$state" = "MERGED" ]; then
       info "PR #${pr_num} (${ids[$i]}) — merged"
       if $prune; then
@@ -1164,10 +1223,11 @@ cmd_view() {
   cur="$(current_branch)"
 
   load_entry_arrays ids head_branches base_branches head_shas base_shas uuids
+  load_pr_cache
 
   if ! $json; then
-    echo "Stack under ${prefix} (trunk: ${trunk})" >&2
-    echo "" >&2
+    echo "Stack under ${prefix} (trunk: ${trunk})"
+    echo ""
   fi
 
   if $json; then
@@ -1191,9 +1251,9 @@ cmd_view() {
       is_merged=false
       [ "$state" = "MERGED" ] && is_merged=true
       pr_json="null"
-      pr_num="$(gh pr view "$hb" --json number --jq .number 2>/dev/null || true)"
+      pr_num="$(entry_pr_number "$hb")"
       if [ -n "$pr_num" ]; then
-        url="$(gh pr view "$hb" --json url --jq .url 2>/dev/null || true)"
+        url="$(entry_pr_url "$hb")"
         pr_json="{\"number\":${pr_num},\"url\":\"$(json_escape "$url")\",\"state\":\"$(json_escape "$state")\"}"
       fi
       $first || branches_json+=","
@@ -1210,10 +1270,10 @@ cmd_view() {
     id="${ids[$i]}"
     hb="${head_branches[$i]}"
     state="$(entry_pr_state "$hb")"
-    pr_num="$(gh pr view "$hb" --json number --jq .number 2>/dev/null || true)"
+    pr_num="$(entry_pr_number "$hb")"
     needs=false
     entry_needs_rebase "$i" base_shas head_branches head_shas && needs=true
-  marker=""
+    marker=""
     [ "$cur" = "$hb" ] || [ "$cur" = "${base_branches[$i]}" ] && marker=" ←"
     if [ "$state" = "MERGED" ]; then
       icon="✅"
@@ -1221,12 +1281,12 @@ cmd_view() {
       icon="🔲"
     fi
     if [ -n "$pr_num" ]; then
-      echo "${icon} #${pr_num} ${id} (${hb})${marker}" >&2
+      echo "${icon} #${pr_num} ${id} (${hb})${marker}"
     else
-      echo "${icon} ${id} (${hb})${marker}" >&2
+      echo "${icon} ${id} (${hb})${marker}"
     fi
-    echo "   head: $(git rev-parse --short "${head_shas[$i]}")  base: $(git rev-parse --short "${base_shas[$i]}")  uuid: ${uuids[$i]:-none}" >&2
-    $needs && echo "   ⚠ needs rebase" >&2
+    echo "   head: $(git rev-parse --short "${head_shas[$i]}")  base: $(git rev-parse --short "${base_shas[$i]}")  uuid: ${uuids[$i]:-none}"
+    $needs && echo "   ⚠ needs rebase"
   done
 
   if [ "${#ids[@]}" -eq 0 ]; then
