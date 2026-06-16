@@ -30,6 +30,8 @@ The extension is split into a thin entry point plus sourced library modules. `gh
 
 Run `script/check.sh` after editing any of these files.
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for a detailed walkthrough of the design, data model, and per-command flow diagrams.
+
 ## Workflow
 
 ```bash
