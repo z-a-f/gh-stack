@@ -6,10 +6,9 @@ cmd_create() {
   require_git_repo
   acquire_stack_lock
 
-  local prefix trunk_ref_name base_commit num base_branch head_branch uuid existing_id
+  local prefix base_commit num base_branch head_branch uuid existing_id
 
   prefix="$(stack_prefix)"
-  trunk_ref_name="$(trunk_ref)"
 
   existing_id="$(commit_stack_id HEAD)"
   if [ -n "$existing_id" ]; then
@@ -26,7 +25,7 @@ cmd_create() {
     die "HEAD $(git rev-parse --short HEAD) is already pushed (on: ${remote_refs}); tagging amends and rewrites it. Tag only local, unpushed commits."
   fi
 
-  base_commit="$(find_base_commit "$prefix" "$trunk_ref_name")"
+  base_commit="$(find_base_commit "$prefix")"
   num="$(next_local_num "$prefix")"
   uuid="$(gen_uuid)"
 

@@ -60,7 +60,6 @@ next_local_num() {
 
 find_base_commit() {
   local prefix="$1"
-  local trunk_ref_name="$2"
   declare -A head_commits=()
 
   while IFS= read -r line; do
@@ -88,34 +87,48 @@ find_base_commit() {
     fi
   done < <(git rev-list --first-parent HEAD)
 
-  fallback_base_commit "$trunk_ref_name"
+  fallback_base_commit
 }
 
+# Resolve the stack base when HEAD carries no existing stack entry. Origin is
+# authoritative: we always prefer origin/T (the trunk T resolved from the
+# repo's default branch) and only consult a local trunk when there is genuinely
+# no remote to fetch from. The error paths are deliberately distinct so the
+# common "I committed on trunk but forgot to fetch / push" cases each get an
+# actionable message instead of one generic failure.
 fallback_base_commit() {
-  local trunk_ref_name="$1"
-  local trunk_branch_name head_sha mb trunk_sha
+  local trunk head_sha mb
 
-  trunk_branch_name="$(trunk_branch)"
+  trunk="$(trunk_branch)"
   head_sha="$(git rev-parse HEAD)"
 
-  if git rev-parse --verify "origin/${trunk_branch_name}" >/dev/null 2>&1; then
-    mb="$(git merge-base HEAD "origin/${trunk_branch_name}")"
+  # 1. origin/T known locally → base off it (origin is authoritative).
+  if git rev-parse --verify "origin/${trunk}" >/dev/null 2>&1; then
+    mb="$(git merge-base HEAD "origin/${trunk}")"
+    if [ "$mb" = "$head_sha" ]; then
+      die "HEAD has nothing beyond origin/${trunk} — commit first"
+    fi
+    echo "$mb"
+    return 0
+  fi
+
+  # 2. origin/T missing but a remote exists → it just hasn't been fetched. Never
+  #    silently fall back to local T here; fetching is the correct fix.
+  if [ -n "$(git remote 2>/dev/null)" ]; then
+    die "origin/${trunk} not found locally — run 'git fetch origin' and retry"
+  fi
+
+  # 3. No remote at all. Fall back to local T only when it is genuinely behind
+  #    HEAD; never when they point at the same commit.
+  if git rev-parse --verify "$trunk" >/dev/null 2>&1; then
+    mb="$(git merge-base HEAD "$trunk")"
     if [ "$mb" != "$head_sha" ]; then
       echo "$mb"
       return 0
     fi
   fi
 
-  if git rev-parse --verify "$trunk_ref_name" >/dev/null 2>&1; then
-    trunk_sha="$(git rev-parse "$trunk_ref_name")"
-    mb="$(git merge-base HEAD "$trunk_sha")"
-    if [ "$mb" != "$head_sha" ]; then
-      echo "$mb"
-      return 0
-    fi
-  fi
-
-  die "cannot determine stack base; fetch origin/${trunk_branch_name} or work on a branch ahead of ${trunk_branch_name}"
+  die "stacked PRs need a GitHub remote; add origin and push ${trunk}"
 }
 
 list_entries() {
