@@ -98,6 +98,8 @@ Rather than store state in a config file, the tool **discovers** the stack on ev
 
 A key performance/offline principle: **one `gh pr list` per invocation**, never per-entry `gh pr view`. It's keyed by head-branch name and best-effort: if it fails (offline), the caches stay empty and the tool degrades to a local-only view where nothing is treated as merged. `entry_is_merged`, `entry_pr_number`, etc. are simple lookups into these maps.
 
+The failure mode is **not binary**, and the unsafe case is the middle one. A clean empty cache (offline) is safe — nothing is treated as merged, so `rebase` leaves the stack alone. A *partial* cache is the hazard: `gh pr list` returns a capped page, so a merged PR whose head branch falls off the page makes `entry_is_merged` return false for an already-merged entry, and `rebase` re-parents its child onto a parent that has already left trunk — silently wrong, with no offline-style degrade to signal it. To shrink the window, `load_pr_cache` scopes the query to the current user (`--author "@me"`; the prefix is per-user so `submit` always authors these PRs), uses a high `--limit`, and **warns if the result count reaches the limit** so truncation surfaces instead of corrupting re-parenting quietly.
+
 ## Commands (`lib/commands.sh`)
 
 ### `gh stack` (create — the default, no subcommand)
